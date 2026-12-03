@@ -71,10 +71,7 @@ public class WorkspaceResolver {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "ws is required: name the working space this request applies to");
         }
-        WorkspaceId id = WorkspaceId.parse(workspace);
-        if (id == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "no such working set: " + workspace);
-        }
+        WorkspaceId id = parse(workspace);
         Path checkout = store.checkoutOf(id);
         if (!Files.exists(checkout.resolve(Constants.DOT_GIT))) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "no such working set: " + workspace);
@@ -82,9 +79,20 @@ public class WorkspaceResolver {
         return checkout;
     }
 
+    /**
+     * The id named by a request, or a refusal: 400 for a name that claims to be a work space but is not
+     * a valid one (a part with "/", "..", "__" or other characters), 404 for anything else.
+     */
     public WorkspaceId parse(String workspace) {
+        return parseOrRefuse(workspace);
+    }
+
+    static WorkspaceId parseOrRefuse(String workspace) {
         WorkspaceId id = WorkspaceId.parse(workspace);
         if (id == null) {
+            if (WorkspaceId.claimsToBeOne(workspace)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "not a valid work space name: " + workspace);
+            }
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "no such working set: " + workspace);
         }
         return id;

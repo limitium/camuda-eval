@@ -145,6 +145,78 @@ class TestSpecTest {
         assertEquals("no", reread.expected.get(0));
     }
 
+    /** A one-case spec whose inputs are the given values, written and read back. */
+    private static List<Object> roundTrip(List<Object> values) {
+        List<String> columns = new java.util.ArrayList<String>();
+        for (int i = 0; i < values.size(); i++) {
+            columns.add("c" + i);
+        }
+        TestSpec spec = new TestSpec(java.util.Collections.singletonList(new DecisionTests("D", columns,
+                Arrays.asList("out"), java.util.Collections.singletonList(
+                        new TestCase("case", values, Arrays.<Object>asList("x"))))));
+        String written = TestSpecWriter.write(spec);
+        List<Object> back = TestSpecReader.read(written).decisions.get(0).cases.get(0).inputs;
+        assertEquals(written, TestSpecWriter.write(TestSpecReader.read(written)), "written twice, the same");
+        return back;
+    }
+
+    @Test
+    @DisplayName("text that YAML 1.1 would read as a date, a null, a number or a merge key stays text")
+    void textThatLooksTypedRoundTripsAsText() {
+        List<Object> values = Arrays.<Object>asList("2024-01-15", "2024-01-15T10:00:00Z", "NULL", "Null", "null", "~",
+                "0x1F", "1_000", ".inf", "-.Inf", ".NaN", "0o17", "017", "1e3", "190:20:30", "<<", "=", "yes", "No", "OFF",
+                "true", "False", "Infinity", "a\\b");
+        assertEquals(values, roundTrip(values));
+    }
+
+    @Test
+    @DisplayName("line breaks and other control characters survive, rather than being folded or refused")
+    void controlCharactersRoundTrip() {
+        List<Object> values = Arrays.<Object>asList("line1\nline2", "tab\there", "cr\rhere", "bell\u0007", "nel\u0085",
+                "trailing ", " leading", "", "quote \"x\"", "it's");
+        assertEquals(values, roundTrip(values));
+    }
+
+    @Test
+    @DisplayName("typed values keep their type: numbers, booleans, null, infinities, lists and maps")
+    void typedValuesRoundTrip() {
+        java.util.Map<String, Object> context = new java.util.LinkedHashMap<String, Object>();
+        context.put("age", 30);
+        context.put("name", "Ana");
+        List<Object> values = Arrays.<Object>asList(50, 1.5, true, false, null, Double.POSITIVE_INFINITY,
+                Double.NEGATIVE_INFINITY, Arrays.<Object>asList("A", 1), context);
+        assertEquals(values, roundTrip(values));
+        List<Object> nan = roundTrip(Arrays.<Object>asList(Double.NaN));
+        assertTrue(Double.isNaN((Double) nan.get(0)));
+    }
+
+    @Test
+    @DisplayName("unquoted, only true and false are booleans: yes, no, on, off stay text, so NO is Norway")
+    void onlyTrueAndFalseAreBooleans() {
+        String yaml = "tests:\n"
+                + "  - decision: D\n"
+                + "    columns: [scenario, a, b, c, d, e, f, g, \"=> out\"]\n"
+                + "    rows:\n"
+                + "      - [case, NO, yes, on, Off, true, FALSE, 2024-01-15, x]\n";
+        assertEquals(Arrays.<Object>asList("NO", "yes", "on", "Off", true, false, "2024-01-15"),
+                TestSpecReader.read(yaml).decisions.get(0).cases.get(0).inputs);
+    }
+
+    @Test
+    @DisplayName("an empty cell is passed as null, not left out: the engine refuses a missing variable")
+    void emptyCellsArePassedAsNull() {
+        String yaml = "tests:\n"
+                + "  - decision: D\n"
+                + "    columns: [scenario, a, b, \"=> out\"]\n"
+                + "    rows:\n"
+                + "      - [case, ~, 1, x]\n";
+        Map<String, Object> inputs = TestSpecReader.read(yaml).decisions.get(0).cases.get(0)
+                .inputsAsMap(Arrays.asList("a", "b"));
+        assertTrue(inputs.containsKey("a"), inputs.toString());
+        assertEquals(null, inputs.get("a"));
+        assertEquals(Integer.valueOf(1), inputs.get("b"));
+    }
+
     // --- errors name the place ---------------------------------------------------------------
 
     @Test

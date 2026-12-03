@@ -4,8 +4,12 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
+  // Relative asset URLs: the service puts a <base href> in index.html, so the same build works at the
+  // domain's root and under a path (BASE_URL=myapp serves it at /myapp/).
+  base: './',
   build: {
-    outDir: '../backend/build/resources/static',
+    // On the service's classpath as /static (see backend/build.gradle)
+    outDir: '../backend/build/frontend/static',
     emptyOutDir: true
   },
   server: {
@@ -14,16 +18,8 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: process.env.API_TARGET || 'http://localhost:7070',
-        changeOrigin: true,
-        secure: false,
-        configure: (proxy, options) => {
-          proxy.on('proxyReq', (proxyReq, req, res) => {
-            console.log('Proxying request:', req.method, req.url);
-          });
-        }
+        changeOrigin: true
       }
     }
   }
 })
-
-

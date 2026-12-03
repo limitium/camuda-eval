@@ -1,6 +1,7 @@
 package limitium.art.camunda.backend.controller;
 
 import limitium.art.camunda.backend.config.GitProperties;
+import limitium.art.camunda.backend.config.Urls;
 import limitium.art.camunda.backend.git.GitRuleStore;
 import limitium.art.camunda.backend.git.RemoteSync;
 import org.springframework.http.ResponseEntity;
@@ -40,15 +41,10 @@ public class SyncController {
     private Map<String, Object> body(RemoteSync.Report report) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("enabled", sync.enabled());
-        body.put("remote", sync.enabled() ? withoutCredentials(properties.getRemoteUrl()) : null);
+        body.put("remote", sync.enabled() ? Urls.withoutCredentials(properties.getRemoteUrl()) : null);
         body.put("everySeconds", properties.getSyncSeconds());
         body.put("last", report);
         body.put("notSent", properties.isEnabled() ? store.notSentAll() : Map.of());
         return body;
-    }
-
-    /** https://user:token@host/repo.git is shown as https://host/repo.git. */
-    static String withoutCredentials(String url) {
-        return url == null ? null : url.replaceFirst("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@", "$1");
     }
 }

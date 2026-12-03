@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import limitium.art.camunda.backend.config.Urls;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -13,12 +14,14 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 
 /**
  * One chat completion from an OpenAI-compatible server, asked for a JSON object. Nothing else is
  * sent anywhere: the server is the one configured, and what it says back is only text until the
- * controller has checked it.
+ * assistant has checked it. A completion may be sent more than once (a server that refuses JSON
+ * mode, a failed generation); with a deadline, none is sent after it and none outlasts it.
  */
 @Component
 public class ChatModel {
@@ -43,6 +46,13 @@ public class ChatModel {
         }
     }
 
+    /** The question's time ran out before the model answered. */
+    public static class OutOfTime extends Failed {
+        public OutOfTime(String message) {
+            super(message);
+        }
+    }
+
     private final AssistantProperties props;
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
@@ -59,16 +69,21 @@ public class ChatModel {
     }
 
     public String complete(List<Message> messages) {
+        return complete(messages, null);
+    }
+
+    /** @param deadline when the question this is part of must be answered by; null for none */
+    public String complete(List<Message> messages, Instant deadline) {
         try {
-            HttpResponse<String> response = send(messages, jsonMode);
+            HttpResponse<String> response = send(messages, jsonMode, deadline);
             if (response.statusCode() == 400 && jsonMode && response.body().contains("response_format")) {
-                LOG.info("assistant: {} refuses response_format; asking without it from now on", endpoint());
+                LOG.info("assistant: {} refuses response_format; asking without it from now on", Urls.withoutCredentials(endpoint()));
                 jsonMode = false;
-                response = send(messages, false);
+                response = send(messages, false, deadline);
             }
             if (response.statusCode() / 100 == 5) {
                 // A local server sometimes fails one generation (Ollama in JSON mode does); once more.
-                response = send(messages, jsonMode);
+                response = send(messages, jsonMode, deadline);
             }
             if (response.statusCode() / 100 != 2) {
                 throw new Failed("the model server answered " + response.statusCode() + ": " + abbreviate(response.body(), 300));
@@ -85,18 +100,38 @@ public class ChatModel {
         } catch (Failed e) {
             throw e;
         } catch (java.net.http.HttpTimeoutException e) {
+            // A timeout that ends at the deadline (give or take the clock) was the deadline's.
+            if (deadline != null && !Instant.now().plusMillis(100).isBefore(deadline)) {
+                throw new OutOfTime("the question took longer than " + props.getDeadlineSeconds() + " s in all");
+            }
             throw new Failed("the model took longer than " + props.getTimeoutSeconds() + " s");
         } catch (java.net.ConnectException e) {
-            throw new Failed("the model server at " + endpoint() + " cannot be reached");
+            // The address may carry credentials: never in a message the screen shows.
+            throw new Failed("the model server at " + Urls.withoutCredentials(endpoint()) + " cannot be reached");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Failed("interrupted");
         } catch (Exception e) {
-            throw new Failed(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            throw new Failed(Urls.withoutCredentials(message));
         }
     }
 
-    private HttpResponse<String> send(List<Message> messages, boolean asJson) throws Exception {
+    /** As long as one answer may take, and never past the deadline; none at all once it has passed. */
+    private Duration timeLeft(Instant deadline) {
+        Duration each = Duration.ofSeconds(Math.max(1, props.getTimeoutSeconds()));
+        if (deadline == null) {
+            return each;
+        }
+        Duration left = Duration.between(Instant.now(), deadline);
+        if (left.isNegative() || left.isZero()) {
+            throw new OutOfTime("the question took longer than " + props.getDeadlineSeconds() + " s in all");
+        }
+        return left.compareTo(each) < 0 ? left : each;
+    }
+
+    private HttpResponse<String> send(List<Message> messages, boolean asJson, Instant deadline) throws Exception {
+        Duration timeout = timeLeft(deadline);
         ObjectNode request = json.createObjectNode();
         request.put("model", props.getModel());
         request.put("temperature", props.getTemperature());
@@ -110,7 +145,7 @@ public class ChatModel {
             list.addObject().put("role", m.role).put("content", m.content);
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(endpoint()))
-                .timeout(Duration.ofSeconds(props.getTimeoutSeconds()))
+                .timeout(timeout)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(request)));
         if (props.getApiKey() != null && !props.getApiKey().isBlank()) {

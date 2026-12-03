@@ -1,314 +1,106 @@
-# Camunda DMN Evaluator
+# camunda-eval
 
-This project provides a complete web application for evaluating Camunda DMN decision tables with a Vue.js frontend and Java backend, containerized using Jib.
+DMN decision tables and their test cases, kept in git and taken through their whole life in one web
+app: edit them in a work space, test them, merge them, release them as tags, and deploy them to the
+applications that run them, through Kafka. Several instances (dev, stg, prod) meet only in one git
+remote; prod can only deploy released versions. Under the app is a Java 8 library that evaluates DMN
+on Camunda's engine, runs YAML test cases, and diffs and merges DMN three ways.
 
-## Architecture
+## Modules
 
-- **Frontend**: Vue.js application with DMN editor and test runner
-- **Backend**: Java application serving both API and static frontend assets
-- **Containerization**: Single container using Jib (no Docker files needed)
+| folder | what it is |
+|---|---|
+| `evaluator/` | Java 8 library: `DmnEvaluator` (Camunda DMN 7.17, FEEL only, safe to share between threads), the YAML test format and its runner (`testspec`), three-way diff and merge of DMN and test specs (`diff`) |
+| `evaluator-test/` | Java 8 library: `DmnYamlTestFactory`, JUnit 5 dynamic tests from DMN + YAML files |
+| `backend/` | the service (Spring Boot 3, Java 17): rules in git (JGit), the test gate, releases, deploys to Kafka, the assistant; serves the UI |
+| `frontend/` | the UI (Vue 3, Tailwind 4, Vite), built into the service by its Gradle build |
+| `docker/`, `docker-compose.yml`, `Dockerfile` | the image and a dev + prod demo |
+| `helm/` | the Kubernetes chart, one instance per tier, and each tier's values: [helm/README.md](helm/README.md) |
+| `e2e/` | the end-to-end check before a release |
+| `docs/` | for the teams whose applications run the rules: [consuming-rules.md](docs/consuming-rules.md) and a reference client |
 
-## Quick Start
+## Build and run
 
-### Build and Run
-
-```sh
-# Build complete application (frontend + backend container)
-make build-all
-
-# Run the containerized application
-make run
-
-# View logs
-make logs
-
-# Stop the application
-make stop
-```
-
-### Custom Base Path Configuration
-
-Deploy the app under a path behind the same domain using a single runtime variable `BASE_URL` (no slashes). For example, `BASE_URL=myapp` serves the app under `http://domain/myapp/` and the API under `http://domain/myapp/api/...`.
+Needs JDK 17 (the libraries are compiled for Java 8), Node 22, and Docker for the demo and the e2e check.
 
 ```sh
-# Build once (no BASE_URL needed at build time)
-make build-all
-
-# Run with different base paths at runtime
-make run BASE_URL=myapp
-make run BASE_URL=another-app
-
-# Or use the example deployment script
-./example-deploy.sh
+./gradlew build                                   # libraries, UI, service jar (backend/build/libs) and every test
+./gradlew test -x installFrontend -x buildFrontend # the Java tests only
+make demo                                         # dev + prod in Docker: http://localhost:7080 and :7081
+make dev                                          # the service on :7070, the UI with hot reload on :5173
+helm/deploy.sh dev                                # install or upgrade the dev tier on Kubernetes
+make help                                         # the rest
 ```
 
-**Environment Variables:**
-- `BASE_URL`: Base path after domain for both frontend and backend (e.g., `myapp`). This is a **runtime-only** configuration.
+The service is configured with `dmn.*` properties; `backend/src/main/resources/application.properties`
+lists every one with its default. In Docker the same settings come from plain environment variables
+(`docker/entrypoint.sh`, and the demo below). `BASE_URL=myapp` serves the UI and the API under `/myapp/`
+instead of the domain's root, from the same build.
 
-The backend automatically:
-1. Sets `server.servlet.context-path=/${BASE_URL}` 
-2. Injects the base URL into the frontend HTML at runtime
-3. The frontend reads the base URL from `window.BASE_URL` and configures axios accordingly
+## Security
 
-### Development
+- **Identity** comes from a header set by the proxy that is the only route to the service
+  (`dmn.auth.user-header`, default `X-Forwarded-User`); a request to `/api` without it is refused
+  with 401. `dmn.auth.allow-anonymous` (one fixed user) is for a laptop or the demo only.
+- **Writes** must carry `X-Requested-By: camunda-eval`, which a page on another site cannot add; the
+  UI is served from the same origin, so no CORS is allowed.
+- **A deploy-only instance** (`dmn.role=deployer`, any other value than `author`/`deployer` stops
+  startup) refuses every write except deploying a release tag, redeploying and putting one back.
+- **Only FEEL runs.** A DMN file naming another expression language (JUEL, a script engine) is refused
+  before it is parsed, and the engine is built with them switched off: a rule can never run code.
+- **Limits:** request bodies (`dmn.web.max-body-size`), one evaluation (`dmn.evaluation.timeout-seconds`),
+  one domain's tests (`dmn.tests.timeout-seconds`), assistant questions (deadline and concurrency).
+- **Secrets** (git token, Kafka SASL, assistant key) come from the environment; they are never shown
+  by the API or written to a log, and the image hands them to the service in a file only it can read.
+  The service runs as an unprivileged user.
 
-```sh
-# Start development environment
-make dev
-
-# This will show instructions for running frontend and backend separately
-```
-
-## Build Commands
-
-```sh
-# Build frontend only
-make build-frontend
-
-# Build backend container only
-make build-backend
-
-# Build complete application
-make build-all
-
-# Clean up build artifacts
-make clean
-```
-
-## API Endpoints
-
-The backend serves both the API and static frontend:
-
-- `GET /` - Frontend application
-- `GET /dmn` - List DMN files
-- `POST /dmn` - Upload DMN file
-- `GET /yaml` - List YAML test files
-- `POST /runs` - Run tests
-- `GET /runs/{id}/status` - Get test run status
-- `GET /api/history` - Commits that changed a domain, table, rule, column or cell (see History below)
-
-## Directory Structure
-
-- `evaluator/` - Core library
-- `evaluator-test/` - Tests and test resources
-- `build.gradle` - Root build config (minimal)
-- `.gitignore` - Standard Java/Gradle ignores
-
-## Usage Examples
-
-### DmnEvaluator - Core Evaluation
-
-The `DmnEvaluator` class provides methods to load and evaluate DMN decision tables with support for typed outputs.
-
-#### Basic Usage
+## The evaluator library
 
 ```java
-import limitium.art.camunda.evaluator.DmnEvaluator;
-import org.camunda.bpm.engine.variable.Variables;
-import java.nio.file.Paths;
+DmnEvaluator evaluator = new DmnEvaluator();      // one is enough: it is safe to share between threads
+DmnEvaluator.DmnDecisionEvaluator fee = evaluator.loadRuleFromString(dmnXml, "FeeCalculator");
 
-// Load DMN from file
-DmnEvaluator evaluator = new DmnEvaluator();
-DmnEvaluator.DmnDecisionEvaluator decision = evaluator.loadRule(
-    Paths.get("src/main/resources/my-decision.dmn"), 
-    "MyDecision"
-);
-
-// Evaluate with variables
-VariableMap vars = Variables.createVariables()
-    .putValue("age", 25)
-    .putValue("country", "US");
-
-// Get raw result
-DmnDecisionResult result = decision.evaluate(vars);
-String output = result.getSingleResult().getSingleEntry();
-```
-
-#### Typed Evaluation Methods
-
-```java
-// String output
-String stringResult = decision.evaluateToString(vars);
-
-// Boolean output (supports boolean values and "true"/"false" strings)
-Boolean boolResult = decision.evaluateToBoolean(vars);
-
-// Number output (supports numeric values and numeric strings)
-Number numResult = decision.evaluateToNumber(vars);
-
-// Using Map instead of VariableMap
-Map<String, Object> inputMap = Map.of("age", 25, "country", "US");
-String result = decision.evaluateToString(inputMap);
-```
-
-#### String-based DMN Loading
-
-```java
-String dmnXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
-    "<definitions xmlns=\"https://www.omg.org/spec/DMN/20191111/MODEL/\">" +
-    "  <decision id=\"MyDecision\">" +
-    "    <decisionTable hitPolicy=\"FIRST\">" +
-    "      <input id=\"age\">" +
-    "        <inputExpression typeRef=\"number\"><text>age</text></inputExpression>" +
-    "      </input>" +
-    "      <output id=\"result\" typeRef=\"string\"/>" +
-    "      <rule id=\"rule1\">" +
-    "        <inputEntry><text>age >= 18</text></inputEntry>" +
-    "        <outputEntry><text>\"Adult\"</text></outputEntry>" +
-    "      </rule>" +
-    "    </decisionTable>" +
-    "  </decision>" +
-    "</definitions>";
-
-DmnEvaluator.DmnDecisionEvaluator decision = evaluator.loadRuleFromString(dmnXml, "MyDecision");
-```
-
-#### Coverage Collection
-
-```java
-// Enable coverage collection
-evaluator.setCollectCoverage(true);
-
-// Run evaluations...
-decision.evaluate(vars);
-
-// Get coverage events
-List<DmnEvaluator.CoverageEvent> events = evaluator.getCoverageEvents();
-for (DmnEvaluator.CoverageEvent event : events) {
-    System.out.println("Decision: " + event.decisionKey + 
-                      ", Rule: " + event.ruleId + 
-                      ", Parameters: " + event.parameters);
+Map<String, Object> trade = new HashMap<>();
+trade.put("country", "US");
+trade.put("amount", 2000000);
+Evaluation result = fee.evaluate(trade);
+if (result.matched()) {                            // no rule matching is an answer, not an exception
+    Object amount = result.result().getSingleEntry();
 }
 ```
 
-### DmnYamlTestFactory - YAML-based Testing
+`loadDecisionsFromString` gives every decision of a file; `Evaluation` also says which rules matched
+(`matchedRules()`) and what the tables on the way gave (`resultsOf(decision)`). A file that is not
+FEEL throughout is refused with `DmnSafety.NonFeelExpressionException`.
 
-The `DmnYamlTestFactory` creates JUnit 5 dynamic tests from YAML test specifications.
+### Test cases in YAML
 
-#### YAML Test Format
-
-Create a YAML file (e.g., `my-decision.yaml`) alongside your DMN file:
+Each `fee.dmn` has its cases in `fee.yaml`: one block per decision, a `scenario` column, the values
+the cases supply, and `=> name` columns for the results they expect (`~` expects that no rule
+matches; several matched rules are expected as a list, `[A, B]`):
 
 ```yaml
 tests:
-  - description: "Adult user should get adult recommendation"
-    decision: "AgeDecision"
-    in:
-      age: 25
-      country: "US"
-    out: "Adult"
-    
-  - description: "Minor user should get minor recommendation"
-    decision: "AgeDecision"
-    in:
-      age: 16
-      country: "US"
-    out: "Minor"
-    
-  - description: "Boolean decision test"
-    decision: "EligibleDecision"
-    in:
-      age: 21
-      hasLicense: true
-    out: true
-    
-  - description: "Numeric decision test"
-    decision: "ScoreDecision"
-    in:
-      points: 85
-    out: 100
+  - decision: FeeCode
+    columns: [scenario,                  country, market, amount,  "=> feeCode", "=> feeCalculatorId"]
+    rows:
+      - [large US main-market trade,     US,      NYSE,   2000000, US-LRG,       TIERED]
+      - [London pays stamp duty,         GB,      LSE,    10000,   UK-STAMP,     STAMP]
 ```
 
-#### JUnit 5 Integration
+A block that supplies every result of a table on the way cuts the chain there and tests what follows
+alone; one that supplies none of them runs the whole chain (supplying only some is an error). The same
+runner (`testspec.CaseRunner`) serves the editor, the release gate and JUnit:
 
 ```java
-import limitium.art.camunda.evaluator.junit.DmnYamlTestFactory;
-import org.junit.jupiter.api.DynamicTest;
-import org.junit.jupiter.api.TestFactory;
-import java.nio.file.Paths;
-import java.util.stream.Stream;
-
-public class MyDmnTests {
-    
+class RuleTest {
     @TestFactory
-    Stream<DynamicTest> dmnTests() throws Exception {
-        return DmnYamlTestFactory.from(Paths.get("src/test/resources"));
-    }
-    
-    // Or with separate DMN and YAML directories
-    @TestFactory
-    Stream<DynamicTest> dmnTestsSeparate() throws Exception {
-        return DmnYamlTestFactory.from(
-            Paths.get("src/test/resources/dmn"),
-            Paths.get("src/test/resources/yaml")
-        );
+    Stream<DynamicTest> rules() throws Exception {
+        return DmnYamlTestFactory.from(Paths.get("src/test/resources/rules"));   // every *.dmn with its *.yaml
     }
 }
 ```
 
-#### Supported Output Types
-
-The factory supports multiple output types in YAML:
-
-```yaml
-tests:
-  # String output
-  - decision: "StringDecision"
-    in: { input: "value" }
-    out: "result"
-    
-  # Boolean output
-  - decision: "BooleanDecision"
-    in: { flag: true }
-    out: true
-    
-  # Number output (integer)
-  - decision: "NumberDecision"
-    in: { value: 42 }
-    out: 100
-    
-  # Number output (decimal)
-  - decision: "DecimalDecision"
-    in: { value: 1.5 }
-    out: 3.14
-```
-
-#### Coverage Reports
-
-When using `DmnYamlTestFactory`, coverage reports are automatically generated at JVM shutdown:
-
-```
-=== DMN Test Coverage Report (YAML) ===
-src/test/resources/my-decision.dmn:
-  AgeDecision:
-    totalRules: 2
-    coveredRules: 2
-    coverage: 1.0
-    uncoveredRules: []
-  _summary:
-    totalRules: 2
-    coveredRules: 2
-    coverage: 1.0
-=== End of Coverage Report ===
-```
-
-## Adding DMN or YAML Tests
-
-Place DMN and YAML files in `evaluator-test/src/test/resources/` and test classes in `evaluator-test/src/test/java/limitium/art/camunda/evaluator/`.
-
-## Requirements
-- Java 8+
-- Gradle 7+
-
-## Dependencies
-
-- Camunda DMN Engine 7.17.0
-- JUnit 5.10.0
-- SnakeYAML 2.2
-
----
-
-For more examples, see the test files in the `evaluator-test` module. 
 ## Demo with Docker
 
 `docker compose up --build` starts dev and prod, which meet only in one git remote. dev authors,
@@ -326,7 +118,9 @@ tests and tries values, and deploys release tags — every other write is refuse
 Each instance is configured by plain environment variables (see `docker/entrypoint.sh`):
 `RULES_ENV` (tier), `RULES_ROLE` (author | deployer), `RULES_ALLOW_DRAFT`, `KAFKA_BOOTSTRAP`,
 `RULES_APPS` (`name=file,file[@topic] …`), `RULES_TOPIC_TEMPLATE` (default `dmn-{app}-{env}`),
-`KAFKA_PROPERTIES` (extra client settings), `GIT_REMOTE_URL`, `GIT_USER`, `GIT_TOKEN`, `RULES_USER`.
+`KAFKA_PROPERTIES` (extra client settings, one `key=value` per line), `GIT_REMOTE_URL`, `GIT_USER`,
+`GIT_TOKEN`, `RULES_USER`. The entrypoint hands them to the service in a file only the service can
+read, never as command-line arguments, and the service runs as the unprivileged user `rules`.
 Both applications read one domain, `fee`, with two tables: Fee Code (country, market and amount
 give a fee code and the calculator to use) and Fee Calculator (the fee amount from the calculator and
 the amount), plus their test cases. The shared git repository is seeded with it on first start from
@@ -335,6 +129,10 @@ with different rules. The topics are created compacted with one partition by `do
 in a `.env` file to change the applications for both tiers; `docker compose down -v` starts afresh.
 The host ports are variables too (`DEV_PORT`, `PROD_PORT`, `KAFKA_DEV_PORT`, `KAFKA_PROD_PORT`, and
 `RULES_IMAGE` for the image's name), so a second stack can run beside this one under another `-p`.
+
+How a deploy lands on an application's topic, and what an application must do to run the rules from
+it, is in [docs/consuming-rules.md](docs/consuming-rules.md), with a Java 8 reference client in
+`docs/client-example` (`./gradlew -p docs/client-example run` follows the demo's dev topic).
 
 ## End-to-end check before a release
 
@@ -354,7 +152,9 @@ e2e/run.sh                 # screenshots and results in e2e/out; the stack is re
 KEEP=1 e2e/run.sh          # leaves it up to look around
 ```
 
-Needs Docker, Node and Google Chrome (`CHROME=/path/to/chrome` for another location).
+Needs Docker, Node and Google Chrome (`CHROME=/path/to/chrome` for another location). The stack's
+assistant points at Ollama on this machine so that its button and drawer are checked too; nothing is
+asked of it, so no model has to be running (`ASSISTANT_URL=` turns it off and skips that screen).
 
 ## History, at any grain
 

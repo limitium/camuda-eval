@@ -1,17 +1,31 @@
 // Headless Chrome for the e2e scripts: the installed one (CHROME to choose another), started here and
 // connected to. Started by puppeteer, it can hang before it is up: a pipe nobody reads fills and Chrome
-// blocks on writing to it. Here stdout is not piped at all and stderr is read to the end. The start is
-// tried three times, as it can take minutes under Rosetta.
+// blocks on writing to it. Here stdout is not piped at all and stderr is read to the end.
+//
+// On an Apple Silicon Mac it is started as arm64 even when this Node is an Intel build: a child takes
+// its parent's architecture, and Chrome under Rosetta can take minutes to start, longest right after
+// Chrome has updated itself. The start is still tried three times.
 import puppeteer from 'puppeteer-core';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
+function appleSilicon() {
+  if (process.platform !== 'darwin') return false;
+  try {
+    return execFileSync('sysctl', ['-n', 'hw.optional.arm64'], { encoding: 'utf8' }).trim() === '1';
+  } catch {
+    return false;
+  }
+}
+// arch execs Chrome in its own place, so the pid spawned is Chrome's and killing it stops Chrome
+const [COMMAND, PREFIX] = appleSilicon() ? ['/usr/bin/arch', ['-arm64', CHROME]] : [CHROME, []];
+
 function start() {
-  const child = spawn(CHROME, [
+  const child = spawn(COMMAND, [...PREFIX,
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${mkdtempSync(join(tmpdir(), 'e2e-'))}`,
     '--no-first-run', '--no-default-browser-check',
     // a tab in the background keeps running its timers and drawing: the scripts use more than one

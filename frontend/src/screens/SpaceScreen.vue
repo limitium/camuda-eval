@@ -47,14 +47,15 @@
                 <Trash2 :size="16" :stroke-width="1.75" aria-hidden="true" />
               </button>
               <template v-else>
-                <span class="text-sm text-ink-2">Remove {{ t }} and its tests?</span>
-                <button type="button" class="btn btn-small btn-danger" @click="remove(t)">Remove</button>
+                <!-- Removed only as the version listed: until that is known, it cannot be removed. -->
+                <span class="text-sm text-ink-2">{{ seenVersions[t] ? `Remove ${t} and its tests?` : versionErrors[t] ? `${t} cannot be removed: which version it is could not be read (${versionErrors[t]}).` : `Reading which version of ${t} this is…` }}</span>
+                <button type="button" class="btn btn-small btn-danger" :disabled="!seenVersions[t]" @click="remove(t)">Remove</button>
                 <button type="button" class="btn btn-small btn-quiet" @click="confirming = null">Keep</button>
               </template>
             </span>
           </div>
           <p v-if="!space.tables.length && space.loading" class="loading px-1 py-5">Reading the domains…</p>
-          <p v-if="!space.tables.length && !space.loading" class="px-1 py-5 text-sm text-ink-2">No domains in this work space yet.</p>
+          <p v-if="!space.tables.length && !space.loading && !space.error" class="px-1 py-5 text-sm text-ink-2">No domains in this work space yet.</p>
         </div>
 
         <form v-if="adding" class="mt-5 max-w-[560px]" @submit.prevent="create">
@@ -66,7 +67,7 @@
           </div>
           <p class="mt-2 text-sm text-ink-2">A domain holds its decision tables and their tests. Its name is the key the running app reads it by, so it cannot change later without changing the app.</p>
         </form>
-        <button v-else type="button" class="btn btn-quiet -ml-2 mt-3" @click="startAdding">
+        <button v-else-if="!space.error" type="button" class="btn btn-quiet -ml-2 mt-3" @click="startAdding">
           <Plus :size="16" :stroke-width="1.75" aria-hidden="true" /> Add a domain
         </button>
 
@@ -82,10 +83,18 @@
             <LineBullet v-if="space.info.targetLine" :line="space.info.targetLine" :main-branch="app.info.mainBranch" size="sm" />
             <span class="font-mono text-[0.8125rem]">{{ space.info.targetLine }}</span>
           </dd>
-          <dt class="text-ink-3">Last commit</dt><dd class="m-0 text-ink"><span class="mono">{{ space.info.head?.slice(0, 7) }}</span> “{{ space.info.lastMessage }}” — {{ space.info.lastModifiedBy }}, <span class="text-xs text-ink-3">{{ whenText(space.info.lastModifiedAt) }}</span></dd>
+          <dt class="text-ink-3">Last commit</dt><dd class="m-0 text-ink"><span class="mono">{{ shortSha(space.info.head) }}</span> “{{ space.info.lastMessage }}” — {{ space.info.lastModifiedBy }}, <span class="text-xs text-ink-3">{{ whenText(space.info.lastModifiedAt) }}</span></dd>
           <dt class="text-ink-3">Commits not merged</dt><dd class="m-0 text-ink">{{ space.info.ahead }}</dd>
         </dl>
-        <button v-if="space.info.owner === app.info.user" type="button" class="btn btn-small btn-danger" @click="deleteSpace">Delete this work space</button>
+        <!-- Deleting removes the branch here and on the remote: said first, what would be lost with it. -->
+        <template v-if="space.info.owner === app.info.user">
+          <div v-if="confirmingDelete" class="flex flex-wrap items-center gap-2" role="group" aria-label="Delete this work space">
+            <span class="text-ink">{{ deleteWarning }}</span>
+            <button type="button" class="btn btn-small btn-danger" :disabled="deleting" :aria-busy="deleting ? 'true' : undefined" @click="deleteSpace">{{ deleting ? 'Deleting…' : 'Delete' }}</button>
+            <button type="button" class="btn btn-small btn-quiet" :disabled="deleting" @click="confirmingDelete = false">Keep</button>
+          </div>
+          <button v-else type="button" class="btn btn-small btn-danger" @click="confirmingDelete = true">Delete this work space</button>
+        </template>
       </details>
       </div>
 
@@ -134,6 +143,7 @@ import { useBar } from '../lib/bar';
 import { useAssistant } from '../lib/assistant';
 import { DmnDocument } from '../lib/dmnModel';
 import { space } from '../lib/space';
+import { shortSha } from '../lib/names';
 import { useStickyFit } from '../lib/stickyFit';
 import { app, spaceIdFromRoute, spacePath, whenText } from '../store';
 
@@ -143,9 +153,12 @@ const spaceId = spaceIdFromRoute(route.params);
 const history = ref(null);
 const decisionNames = reactive({});
 // The version of each file as listed: removing is refused if it changed since (someone saved).
-const seenVersions = {};
+const seenVersions = reactive({});
+const versionErrors = reactive({});
 const problems = reactive({});
 const confirming = ref(null);
+const confirmingDelete = ref(false);
+const deleting = ref(false);
 const adding = ref(false);
 const newName = ref('');
 const addField = ref(null);
@@ -185,16 +198,24 @@ const intro = computed(() => {
 });
 
 async function load() {
-  await space.open(spaceId);
+  try {
+    await space.open(spaceId);
+  } catch {
+    return; // said above the steps; nothing below is read from a space that could not be
+  }
   for (const t of space.tables) {
     api.readDmn(spaceId, t).then(({ content, etag }) => {
       seenVersions[t] = etag;
+      delete versionErrors[t];
       try {
         decisionNames[t] = new DmnDocument(content).read().map((d) => d.name);
       } catch {
         decisionNames[t] = null;
       }
-    }).catch(() => {});
+    }).catch((error) => {
+      delete seenVersions[t];
+      versionErrors[t] = error.message;
+    });
     api.testProblems(spaceId, t).then((p) => { problems[t] = p; });
   }
 }
@@ -233,7 +254,7 @@ async function create() {
 async function remove(t) {
   confirming.value = null;
   try {
-    await api.deleteFile(spaceId, t, seenVersions[t] ?? null);
+    await api.deleteFile(spaceId, t, seenVersions[t]);
     app.forgetVerdict(spaceId, t);
     app.say(spaceId ? `Removed ${t}. It is gone from this work space; the last commit still has it until you commit again.` : `Removed ${t} and its tests.`, 'plain');
     await load();
@@ -247,13 +268,28 @@ async function remove(t) {
   }
 }
 
+// What deleting would lose: the commits not merged, and the changes not committed.
+const deleteWarning = computed(() => {
+  const ahead = space.info?.ahead || 0;
+  const lost = [
+    ahead && `${ahead} ${ahead === 1 ? 'commit' : 'commits'} not merged`,
+    space.changes.length && 'the uncommitted changes'
+  ].filter(Boolean);
+  if (!lost.length) return `Delete ${route.params.name}? Everything in it is merged; nothing is lost.`;
+  const what = lost.join(' and ');
+  return `Delete ${route.params.name}? ${what.charAt(0).toUpperCase()}${what.slice(1)} ${lost.length === 1 && ahead === 1 ? 'is' : 'are'} lost, here and on the remote.`;
+});
+
 async function deleteSpace() {
+  deleting.value = true;
   try {
     await api.deleteSpace(spaceId);
     app.say(`Deleted the work space ${route.params.name}. Changes already merged are unaffected.`, 'plain');
     router.push('/');
   } catch (error) {
     app.say(`The work space was not deleted: ${error.message}`, 'needs');
+  } finally {
+    deleting.value = false;
   }
 }
 
@@ -275,7 +311,7 @@ useBar(() => {
       if (merged.value) return { hint: `Merged into ${space.info.targetLine || app.info.mainBranch}.` };
       return { primary: { label: 'Merge', run: () => router.push(`${base}/land`) } };
     default:
-      if (!space.tables.length && !space.loading) return { primary: { label: 'Add a domain', run: startAdding } };
+      if (!space.tables.length && !space.loading && !space.error) return { primary: { label: 'Add a domain', run: startAdding } };
       return {};
   }
 });

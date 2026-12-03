@@ -7,16 +7,16 @@
       <h1 class="text-xl">Commit <span class="mono">{{ info.shortSha }}</span></h1>
       <p class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <span v-for="v in info.versions" :key="v" class="inline-flex items-center gap-1.5">
-          <LineBullet v-if="lineOfTag(v)" :line="lineOfTag(v)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOfTag(v), app.info.mainBranch)" />
+          <LineBullet v-if="lineOfTag(v)" :line="lineOfTag(v)" :main-branch="app.info.mainBranch" size="sm" :title="lineOfTag(v)" />
           <span class="tag">{{ v }}</span>
         </span>
         <span v-for="t in info.tips" :key="t" class="meta inline-flex items-center gap-1.5">
-          <LineBullet v-if="isLine(t)" :line="t" :main-branch="app.info.mainBranch" size="sm" />
+          <LineBullet v-if="isLine(t, app.info.mainBranch)" :line="t" :main-branch="app.info.mainBranch" size="sm" />
           newest on {{ t }}
         </span>
         <span v-if="runningIn.length" class="state state-live">runs in {{ runningIn.join(', ') }}</span>
       </p>
-      <p class="mt-3.5 max-w-[70ch] text-lg">“{{ plainMessage(info.message.split('\n')[0], app.info.mainBranch) }}”</p>
+      <p class="mt-3.5 max-w-[70ch] text-lg">“{{ plainMessage(info.message.split('\n')[0]) }}”</p>
       <p class="meta mt-1">{{ info.author }} · <span class="text-xs text-ink-3">{{ whenText(info.when) }}</span> · <span class="mono text-ink-3">{{ info.sha }}</span></p>
 
       <section class="mt-9 grid gap-2">
@@ -36,14 +36,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ChevronRight } from 'lucide-vue-next';
 import LineBullet from '../components/LineBullet.vue';
 import TestReport from '../components/TestReport.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
-import { app, lineName, plainMessage, spacePath, whenText } from '../store';
+import { stampedName } from '../lib/names';
+import { isLine, lineOfTag } from '../lib/routes';
+import { app, plainMessage, spacePath, whenText } from '../store';
 
 /*
  * Any commit, opened: what it is, what names it, and its domains — each to look at, change without
@@ -58,13 +60,6 @@ const report = ref(null);
 const testing = ref(false);
 const testError = ref(null);
 const runningIn = ref([]);
-
-const isLine = (branch) => branch === app.info.mainBranch || /^release\/\d+\.\d+(\.\d+)?$/.test(branch);
-// release/M.m for a tag vM.m.p.
-const lineOfTag = (tag) => {
-  const m = /^v(\d+)\.(\d+)/.exec(tag || '');
-  return m ? `release/${m[1]}.${m[2]}` : null;
-};
 
 onMounted(async () => {
   try {
@@ -92,8 +87,7 @@ async function runTests() {
 
 async function startSpace() {
   try {
-    const stamp = new Date().toISOString().slice(5, 16).replace(/[-T:]/g, '');
-    const created = await api.createSpace(`from-${info.value.shortSha}-${stamp}`, info.value.versions[0] || info.value.sha);
+    const created = await api.createSpace(stampedName(`from-${info.value.shortSha}`), info.value.versions[0] || info.value.sha);
     app.say(`Started ${created.name} on ${info.value.versions[0] || info.value.shortSha}.`, 'clean');
     router.push(spacePath(created.id));
   } catch (error) {

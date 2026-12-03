@@ -20,6 +20,16 @@ public class AssistantProperties {
     private String apiKey = "";
     /** One answer may take a while on a local model; a repair round makes two. */
     private int timeoutSeconds = 120;
+    /**
+     * A whole question — every answer, retry and repair round it takes — is answered within this, or
+     * not at all: no model call starts after it, and none runs past it.
+     */
+    private int deadlineSeconds = 180;
+    /**
+     * Questions answered at once; one more is refused (503) rather than queued, so slow answers can
+     * never take every request thread of the server.
+     */
+    private int maxConcurrent = 2;
     private int maxTokens = 900;
     /** Low: the assistant should say the same true thing twice, not something new each time. */
     private double temperature = 0.2;
@@ -66,6 +76,22 @@ public class AssistantProperties {
 
     public void setTimeoutSeconds(int timeoutSeconds) {
         this.timeoutSeconds = timeoutSeconds;
+    }
+
+    public int getDeadlineSeconds() {
+        return deadlineSeconds;
+    }
+
+    public void setDeadlineSeconds(int deadlineSeconds) {
+        this.deadlineSeconds = deadlineSeconds;
+    }
+
+    public int getMaxConcurrent() {
+        return maxConcurrent;
+    }
+
+    public void setMaxConcurrent(int maxConcurrent) {
+        this.maxConcurrent = maxConcurrent;
     }
 
     public int getMaxTokens() {

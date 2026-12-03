@@ -186,6 +186,9 @@ const Applying = defineComponent({
       const m = props.message;
       if (m.status === 'done') return h('p', { class: `m-0 ${props.done ? 'state state-edit' : 'state state-clean'}` }, props.done || `Done${m.statusText ? `: ${m.statusText}` : ''}`);
       const failed = m.status === 'failed' ? h('p', { class: 'm-0 font-semibold text-needs-ink' }, `Not done: ${m.statusText || 'it was refused'}`) : null;
+      if (m.status !== 'running' && assistant.expired(m)) {
+        return failed || h('p', { class: 'm-0 text-xs text-ink-2' }, 'Proposed too long ago to be done now — ask again.');
+      }
       if (m.status === 'running' || assistant.canApply(m, props.route)) {
         const running = m.status === 'running';
         const buttons = [h('button', {

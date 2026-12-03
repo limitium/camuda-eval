@@ -1,0 +1,26 @@
+camunda-eval {{ include "camunda-eval.tag" . }} for tier {{ .Values.tier }}: role {{ .Values.role }}, release {{ .Release.Name }} in {{ .Release.Namespace }}.
+{{- $base := include "camunda-eval.basePath" . }}
+{{- if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
+  UI: https://{{ first .Values.httpRoute.hostnames }}{{ $base }}/
+{{- end }}
+  Status: kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "camunda-eval.fullname" . }}
+  Local:  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "camunda-eval.fullname" . }} 7070:{{ .Values.service.port }}
+          then http://localhost:7070{{ $base }}/{{ if not .Values.auth.anonymousUser }} (the API answers only with the {{ .Values.auth.userHeader }} header){{ end }}
+{{- if not .Values.git.remoteUrl }}
+
+NOTE: git.remoteUrl is blank: the rules repository is on this instance's volume only, and nothing made
+here reaches another tier. Keep the volume; set git.remoteUrl later and the remote receives it.
+{{- end }}
+{{- if not .Values.kafka.apps }}
+
+NOTE: kafka.apps is empty, so nothing can be deployed from this instance.
+{{- end }}
+{{- if .Values.auth.anonymousUser }}
+
+WARNING: auth.anonymousUser is set: every request is {{ .Values.auth.anonymousUser }}, whoever sends it.
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+NOTE: networkPolicy is off. Any pod that can reach the service can claim any identity with the
+{{ .Values.auth.userHeader }} header; turn it on so that only the gateway gets in.
+{{- end }}

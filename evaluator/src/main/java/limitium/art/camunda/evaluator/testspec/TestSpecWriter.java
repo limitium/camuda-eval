@@ -1,7 +1,12 @@
 package limitium.art.camunda.evaluator.testspec;
 
+import org.yaml.snakeyaml.nodes.NodeId;
+import org.yaml.snakeyaml.nodes.Tag;
+import org.yaml.snakeyaml.resolver.Resolver;
+
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Emits the canonical form of a test spec, with columns padded so the rows line up.
@@ -19,6 +24,12 @@ public final class TestSpecWriter {
      * columnar format: header and data should read as one table.
      */
     private static final String ROW_PREFIX = rowPrefix();
+    /**
+     * Full YAML 1.1 typing, stricter than {@link TestSpecReader}'s: text any YAML 1.1 reader would take
+     * for another type is quoted, so the file means the same to the editor, which reads YAML 1.1, as
+     * it does here.
+     */
+    private static final Resolver YAML_1_1 = new Resolver();
 
     private static String rowPrefix() {
         StringBuilder sb = new StringBuilder();
@@ -122,8 +133,26 @@ public final class TestSpecWriter {
         if (value == null) {
             return "~";
         }
+        if (value instanceof Double || value instanceof Float) {
+            double number = ((Number) value).doubleValue();
+            // Java spells these NaN and Infinity, which YAML reads as text.
+            if (Double.isNaN(number)) {
+                return ".nan";
+            }
+            if (Double.isInfinite(number)) {
+                return number > 0 ? ".inf" : "-.inf";
+            }
+        }
         if (value instanceof Boolean || value instanceof Number) {
             return value.toString();
+        }
+        if (value instanceof Map) {
+            StringBuilder sb = new StringBuilder("{");
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                sb.append(sb.length() > 1 ? ", " : "").append(scalar(entry.getKey()))
+                        .append(": ").append(scalar(entry.getValue()));
+            }
+            return sb.append('}').toString();
         }
         if (value instanceof List) {
             List<?> list = (List<?>) value;
@@ -141,17 +170,18 @@ public final class TestSpecWriter {
     }
 
     private static boolean needsQuoting(String text) {
-        if (text.isEmpty()) {
+        if (text.isEmpty() || !text.trim().equals(text)) {
             return true;
         }
-        if (!text.trim().equals(text)) {
+        // Text YAML would read as a number, a boolean, null, a date or a merge key, decided by YAML's
+        // own rules rather than a copy of them: 0x1F, 1_000, .inf, NULL and 2024-01-15 included.
+        if (YAML_1_1.resolve(NodeId.scalar, text, true) != Tag.STR) {
             return true;
         }
-        // Anything that would parse as another type, or that flow syntax would cut in half.
+        // What flow syntax would cut in half, or read as a comment, an anchor, a tag or a block.
         if (text.indexOf(',') >= 0 || text.indexOf('[') >= 0 || text.indexOf(']') >= 0
                 || text.indexOf('{') >= 0 || text.indexOf('}') >= 0 || text.indexOf('#') >= 0
-                || text.indexOf(':') >= 0 || text.indexOf('"') >= 0 || text.indexOf('\'') >= 0
-                || text.indexOf('\n') >= 0) {
+                || text.indexOf(':') >= 0 || text.indexOf('"') >= 0 || text.indexOf('\'') >= 0) {
             return true;
         }
         char first = text.charAt(0);
@@ -159,30 +189,47 @@ public final class TestSpecWriter {
                 || first == '>' || first == '|' || first == '%' || first == '@' || first == '`') {
             return true;
         }
-        if (looksLikeNumber(text) || looksLikeBoolean(text) || "~".equals(text) || "null".equals(text)) {
-            return true;
+        for (int i = 0; i < text.length(); i++) {
+            if (isControl(text.charAt(i))) {
+                return true;
+            }
         }
         return false;
     }
 
-    private static boolean looksLikeNumber(String text) {
-        try {
-            Double.parseDouble(text);
-            return true;
-        } catch (NumberFormatException e) {
-            return false;
-        }
+    /** Line breaks, tabs and the like: only a double-quoted scalar can hold them unchanged. */
+    private static boolean isControl(char c) {
+        return c < 0x20 || c == 0x7F || c == 0x85 || c == 0x2028 || c == 0x2029 || c == 0xFEFF;
     }
 
-    private static boolean looksLikeBoolean(String text) {
-        String lower = text.toLowerCase();
-        return "true".equals(lower) || "false".equals(lower)
-                || "yes".equals(lower) || "no".equals(lower)
-                || "on".equals(lower) || "off".equals(lower);
-    }
-
+    /** A double-quoted scalar: the one YAML style that can hold every character. */
     private static String quote(String text) {
-        return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        StringBuilder sb = new StringBuilder(text.length() + 2).append('"');
+        for (int i = 0; i < text.length(); i++) {
+            String escaped = escape(text.charAt(i));
+            if (escaped != null) {
+                sb.append(escaped);
+            } else {
+                sb.append(text.charAt(i));
+            }
+        }
+        return sb.append('"').toString();
+    }
+
+    /**
+     * How a double-quoted scalar has to write a character, or null when it can stand as it is. A raw
+     * line break would be folded into a space on reading, and YAML refuses other control characters.
+     */
+    private static String escape(char c) {
+        switch (c) {
+            case '"': return "\\\"";
+            case '\\': return "\\\\";
+            case '\n': return "\\n";
+            case '\r': return "\\r";
+            case '\t': return "\\t";
+            default:
+                return isControl(c) ? String.format("\\u%04X", (int) c) : null;
+        }
     }
 
     private static Object at(List<Object> values, int index) {

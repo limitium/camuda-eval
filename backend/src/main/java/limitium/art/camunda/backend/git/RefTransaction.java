@@ -1,16 +1,11 @@
 package limitium.art.camunda.backend.git;
 
-import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.ObjectId;
-import org.eclipse.jgit.lib.RefUpdate;
-import org.eclipse.jgit.lib.Repository;
-import org.eclipse.jgit.transport.PushResult;
-import org.eclipse.jgit.transport.RefSpec;
-import org.eclipse.jgit.transport.RemoteRefUpdate;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -19,16 +14,22 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>Every step that can fail for a reason of substance (merging, tests) happened before this runs;
  * what remains is pointer updates. Locally each is a compare-and-swap against the value read when
- * the action was computed; on the remote they go in one atomic push, never forced. If anything is
- * refused — a line moved here, another instance moved it there, the remote is unreachable — the
- * local moves are swapped back and the caller is told which, so the person can look again.
+ * the action was computed; on the remote they go through the {@link RemoteGateway}: each a
+ * compare-and-swap against what this instance last saw there, never forced, and two or more in one
+ * atomic push — a remote that cannot do that refuses the whole action rather than taking part of it.
+ * If anything is refused — a line moved here, another instance moved it there, the remote is
+ * unreachable or not atomic — the local moves are swapped back and the caller is told which, so the
+ * person can look again. Should a swap back itself fail, that is said too, never hidden.
  */
 final class RefTransaction {
+
+    private static final Logger log = LoggerFactory.getLogger(RefTransaction.class);
 
     static final class Move {
         final String ref;
         /** Null when the ref is created. */
         final ObjectId from;
+        /** Null when the ref is removed. */
         final ObjectId to;
 
         Move(String ref, ObjectId from, ObjectId to) {
@@ -38,6 +39,10 @@ final class RefTransaction {
         }
     }
 
+    /**
+     * MOVED (changed here), REMOTE_REFUSED (changed there), REMOTE_UNREACHABLE, REMOTE_NOT_ATOMIC, or
+     * UNDO_FAILED (refused, and a ref could not be put back here).
+     */
     static final class Refused extends RuntimeException {
         final String code;
 
@@ -60,97 +65,91 @@ final class RefTransaction {
      *                  the ref lock there would invert the lock order.
      */
     static void apply(GitRuleStore store, List<Move> moves, boolean serialise) throws IOException {
-        ReentrantLock refLock = serialise ? store.lock() : new ReentrantLock();
-        refLock.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            Repository repository = git.getRepository();
+        SharedRepository shared = store.shared();
+        ReentrantLock refLock = serialise ? shared.refLock : null;
+        if (refLock != null) {
+            refLock.lock();
+        }
+        try {
             List<Move> done = new ArrayList<>();
             for (Move move : moves) {
-                if (!swap(repository, move.ref, move.from, move.to)) {
-                    undo(repository, done);
-                    throw new Refused("MOVED", move.ref.replaceFirst("^refs/(heads|tags)/", "")
-                            + " changed while this was being prepared; nothing was changed — look again");
+                if (!shared.cas(move.ref, move.from, move.to)) {
+                    undo(shared, done, short_(move.ref) + " changed while this was being prepared; nothing was changed — look again");
+                    throw new Refused("MOVED", short_(move.ref) + " changed while this was being prepared; nothing was changed — look again");
                 }
                 done.add(move);
             }
-            if (!store.properties().hasRemote()) {
-                return;
-            }
-            String refused = send(store, git, moves);
-            if (refused != null) {
-                undo(repository, done);
-                throw new Refused(refused.startsWith("unreachable") ? "REMOTE_UNREACHABLE" : "REMOTE_REFUSED",
-                        refused.startsWith("unreachable")
-                                ? "the shared repository could not be reached, so nothing was changed here either: " + refused.substring(12)
-                                : "another instance changed " + refused + " first; nothing was changed — look again");
-            }
-            for (Move move : moves) {
-                store.clearNotSent(move.ref);
-            }
-        } finally {
-            refLock.unlock();
-        }
-    }
-
-    /** Null when every ref reached the remote; else which one did not, or "unreachable: why". */
-    private static String send(GitRuleStore store, Git git, List<Move> moves) {
-        ReentrantLock remote = store.remoteLock();
-        remote.lock();
-        try {
-            store.ensureOrigin();
-            List<RefSpec> specs = new ArrayList<>();
-            for (Move move : moves) {
-                specs.add(new RefSpec(move.ref + ":" + move.ref));
-            }
-            Iterable<PushResult> results;
-            try {
-                results = git.push().setRemote("origin").setCredentialsProvider(store.remoteCredentials())
-                        .setTimeout(store.properties().getRemoteTimeoutSeconds())
-                        .setRefSpecs(specs).setForce(false).setAtomic(true).call();
-            } catch (org.eclipse.jgit.api.errors.TransportException e) {
-                if (e.getMessage() != null && e.getMessage().toLowerCase().contains("atomic")) {
-                    results = git.push().setRemote("origin").setCredentialsProvider(store.remoteCredentials())
-                            .setTimeout(store.properties().getRemoteTimeoutSeconds())
-                            .setRefSpecs(specs).setForce(false).call();
-                } else {
+            if (store.gateway().enabled()) {
+                RemoteGateway.Outcome outcome;
+                try {
+                    outcome = store.gateway().move(moves);
+                } catch (IOException | RuntimeException e) {
+                    undo(shared, done, "nothing was sent: " + e.getMessage());
                     throw e;
                 }
-            }
-            for (PushResult result : results) {
-                for (RemoteRefUpdate update : result.getRemoteUpdates()) {
-                    if (update.getStatus() != RemoteRefUpdate.Status.OK && update.getStatus() != RemoteRefUpdate.Status.UP_TO_DATE) {
-                        return update.getRemoteName().replaceFirst("^refs/(heads|tags)/", "");
-                    }
+                if (!outcome.allDone()) {
+                    Refused refused = refusal(outcome);
+                    undo(shared, done, refused.getMessage());
+                    throw refused;
                 }
             }
-            return null;
-        } catch (Exception e) {
-            return "unreachable: " + e.getMessage();
+            List<String> created = new ArrayList<>();
+            for (Move move : moves) {
+                store.gateway().clearNotSent(move.ref);
+                if (move.to != null) {
+                    created.add(move.ref);
+                }
+            }
+            // A ref this made (a closed line recreated by a fix) is no longer one to remove.
+            store.gateway().created(created);
         } finally {
-            remote.unlock();
+            if (refLock != null) {
+                refLock.unlock();
+            }
         }
     }
 
-    private static void undo(Repository repository, List<Move> done) throws IOException {
+    private static Refused refusal(RemoteGateway.Outcome outcome) {
+        if (outcome.notAtomic) {
+            return new Refused("REMOTE_NOT_ATOMIC", "the shared repository cannot move several branches in one step (it does not"
+                    + " support atomic push), and moving them one by one could leave some moved and others not;"
+                    + " nothing was changed");
+        }
+        if (outcome.unreachable != null) {
+            return new Refused("REMOTE_UNREACHABLE", "the shared repository could not be reached, so nothing was changed here either: "
+                    + outcome.unreachable);
+        }
+        List<String> names = new ArrayList<>();
+        for (String ref : outcome.changedThere) {
+            names.add(short_(ref));
+        }
+        if (!names.isEmpty()) {
+            return new Refused("REMOTE_REFUSED", "another instance changed " + String.join(", ", names) + " first; nothing was changed — look again");
+        }
+        java.util.Map.Entry<String, String> first = outcome.refused.entrySet().iterator().next();
+        return new Refused("REMOTE_REFUSED", "the shared repository refused " + short_(first.getKey()) + " (" + first.getValue()
+                + "); nothing was changed");
+    }
+
+    /** Swaps the moves made so far back; a ref that moved meanwhile cannot be, and that is reported, not ignored. */
+    private static void undo(SharedRepository shared, List<Move> done, String why) throws IOException {
+        List<String> stuck = new ArrayList<>();
         for (int i = done.size() - 1; i >= 0; i--) {
             Move move = done.get(i);
-            swap(repository, move.ref, move.to, move.from);
+            if (!shared.cas(move.ref, move.to, move.from)) {
+                stuck.add(short_(move.ref));
+            }
+        }
+        if (!stuck.isEmpty()) {
+            log.error("{}; and {} could not be put back here", why, stuck);
+            throw new Refused("UNDO_FAILED", why + " — but " + String.join(", ", stuck) + (stuck.size() == 1 ? " was" : " were")
+                    + " changed here meanwhile and could not be put back, so " + (stuck.size() == 1 ? "it does" : "they do")
+                    + " not point where " + (stuck.size() == 1 ? "it" : "they") + " did; look at " + (stuck.size() == 1 ? "it" : "them")
+                    + " before going on");
         }
     }
 
-    /** Compare-and-swap; {@code from} or {@code to} null for "absent". */
-    private static boolean swap(Repository repository, String ref, ObjectId from, ObjectId to) throws IOException {
-        RefUpdate update = repository.updateRef(ref);
-        update.setExpectedOldObjectId(from == null ? ObjectId.zeroId() : from);
-        update.setForceUpdate(true);
-        RefUpdate.Result result;
-        if (to == null) {
-            result = update.delete();
-        } else {
-            update.setNewObjectId(to);
-            result = update.update();
-        }
-        return Arrays.asList(RefUpdate.Result.NEW, RefUpdate.Result.FAST_FORWARD, RefUpdate.Result.FORCED,
-                RefUpdate.Result.NO_CHANGE).contains(result);
+    private static String short_(String ref) {
+        return ref.replaceFirst("^refs/(heads|tags)/", "");
     }
 }

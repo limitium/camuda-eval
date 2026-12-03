@@ -1,0 +1,54 @@
+# stg: deploys release tags, as prod will, to stg's own brokers. No authoring, no drafts.
+# Merged over camunda-eval/values.yaml:  helm/deploy.sh stg
+# Lines marked "set:" name this cluster's own services; fill them in before the first deploy.
+
+tier: stg
+role: deployer
+allowDraft: false
+
+image:
+  registry: registry.example.internal/rules      # set
+  tag: "1.0-SNAPSHOT"                            # set: the build that passed dev
+
+kafka:
+  bootstrap: kafka-stg.example.internal:9093     # set: stg's brokers
+  apps:                                          # set: as on dev
+    - name: emea-street
+      files: [fee]
+    - name: amer-street
+      files: [fee]
+
+git:
+  remoteUrl: https://git.example.internal/rules/rules.git   # set: the same remote as dev
+
+# GIT_USER, GIT_TOKEN and KAFKA_PROPERTIES.
+secret:
+  existingSecret: camunda-eval-env
+
+basePath: /camunda-eval
+
+httpRoute:
+  enabled: true
+  parentRefs:                                    # set
+    - name: gateway-svc
+      namespace: tr-gateway
+      sectionName: https
+  hostnames:
+    - rules.stg.example.internal                 # set
+
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tr-gateway   # set
+
+persistence:
+  size: 5Gi
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 768Mi
+  limits:
+    memory: 1Gi

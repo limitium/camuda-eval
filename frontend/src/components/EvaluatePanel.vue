@@ -95,7 +95,12 @@ const runIds = computed(() => {
   const group = groupsOf(props.decisions.filter((d) => d.tabular)).find((g) => g.some((d) => d.id === props.decision.id)) || [props.decision];
   return group.map((d) => d.id);
 });
+// Each run is numbered: an answer that arrives after another table was opened (or another run was
+// started) belongs to that earlier one, and is dropped.
+let runs = 0;
 watch(() => props.decision.id, () => {
+  runs++;
+  busy.value = false;
   steps.value = [];
   emit('answer', null);
 }, { immediate: true });
@@ -162,18 +167,22 @@ function plainError(message) {
 }
 
 async function run() {
+  const mine = ++runs;
   busy.value = true;
   // Every value this scope needs is sent, blank ones as "no value", so a rule saying "any" still matches.
   const inputs = {};
   for (const v of variables.value) inputs[v.name] = fromCellText(values[v.name] ?? '');
   const xml = props.xml();
+  // The tables as they were asked about: what is on screen may have changed by the time they answer.
+  const asked = chain.value;
   try {
-    const answers = await Promise.all(chain.value.map((d) => api.evaluate(xml, d.id, inputs).catch((e) => ({ error: e.message, results: [], matched: [] }))));
+    const answers = await Promise.all(asked.map((d) => api.evaluate(xml, d.id, inputs).catch((e) => ({ error: e.message, results: [], matched: [] }))));
+    if (mine !== runs) return;
     const matched = [];
     const overlap = [];
     const failedIds = new Set();
-    const runIds = new Set(chain.value.map((d) => d.id));
-    steps.value = chain.value.map((d, i) => {
+    const runIds = new Set(asked.map((d) => d.id));
+    steps.value = asked.map((d, i) => {
       const a = answers[i];
       // A table whose input table failed fails for that reason; say that once, where it happened.
       const blockedBy = d.requires.filter((r) => runIds.has(r) && failedIds.has(r)).map((r) => byId.value.get(r)?.name);
@@ -198,7 +207,7 @@ async function run() {
     });
     emit('answer', { matched, overlap });
   } finally {
-    busy.value = false;
+    if (mine === runs) busy.value = false;
   }
 }
 

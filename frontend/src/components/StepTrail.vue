@@ -1,4 +1,5 @@
 <template>
+  <div>
   <!-- The work space's steps in order, in the colour of the branch it merges into; the next step a ring. -->
   <nav class="flex h-[var(--trail)] items-center justify-between gap-6 overflow-x-auto border-b border-rule bg-ground px-[var(--gutter)] max-md:pr-10 max-md:[mask-image:linear-gradient(to_right,black_80%,transparent)]" aria-label="Steps">
     <ol class="m-0 flex flex-none list-none items-center p-0" :style="{ '--route': colour }">
@@ -37,9 +38,14 @@
     </ol>
     <p v-if="space.info" class="hidden flex-none items-center gap-2 text-sm text-ink-2 lg:flex">
       <LineBullet :line="space.info.targetLine" :main-branch="app.info.mainBranch" size="sm" />
-      {{ purposeOf(space.info, app.info.mainBranch) }}
+      {{ purposeOf(space.info) }}
     </p>
   </nav>
+  <!-- The space could not be read: the steps and the screen below may be out of date, and say so. -->
+  <p v-if="space.error" class="notice notice-needs m-0 max-w-none rounded-none border-x-0 border-t-0 px-[var(--gutter)] py-2.5" role="alert">
+    <strong>This work space could not be read:</strong> {{ space.error }}. What is shown may be out of date — reload the page once it answers.
+  </p>
+  </div>
 </template>
 
 <script setup>

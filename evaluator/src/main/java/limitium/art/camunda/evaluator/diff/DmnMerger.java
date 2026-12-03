@@ -35,9 +35,14 @@ import java.util.Set;
  * on ours (its diagram and anything this merge does not understand are kept) and answered
  * conflicts are applied; open ones read as "ours" in the preview and leave {@code mergedXml} null.
  *
- * <p>Identity: a decision by id; a column by id, then by what it checks or gives; a rule by id, then
- * by its conditions. A rule that can only be paired by similarity is never guessed at
- * ({@link MergeConflict.Kind#LOW_CONFIDENCE_MATCH}).
+ * <p>Identity: a decision by id; a column exactly as {@link DmnDiffer} pairs it (by id, then by what it
+ * checks or gives, then by heading); a rule by id, then by its conditions. A rule that can only be
+ * paired by similarity — judged on cells aligned by column, as the diff judges it — is never guessed
+ * at ({@link MergeConflict.Kind#LOW_CONFIDENCE_MATCH}).
+ *
+ * <p>Writing: the merged table is ours, edited in place. Only cells, rules and columns that differ
+ * from ours are touched; anything the merge does not model (expression languages, extension
+ * elements, ids) stays as it was, and an empty cell stays empty.
  */
 public final class DmnMerger {
 
@@ -184,27 +189,37 @@ public final class DmnMerger {
                 }
                 return;
             }
+            if (!b.tabular || !o.tabular || !t.tabular) {
+                // The expression first: taking their side swaps in their whole element, so the merged
+                // name goes on afterwards, onto whichever element is there by then.
+                expression(id, b, o, t);
+                decisionName(id, b, o, t);
+                return;
+            }
+            decisionName(id, b, o, t);
+            new TableMerge(this, id, b, o, t).run();
+        }
+
+        void decisionName(final String id, DecisionTableReader.Table b, DecisionTableReader.Table o, DecisionTableReader.Table t) {
             text(id, null, null, "#name", "name of table '" + name(b) + "'", b.decisionName, o.decisionName, t.decisionName,
                     new Apply() {
                         public void to(String value) {
                             Element d = byId(out, id);
-                            if (d != null && value != null) {
+                            if (d != null && value != null && !value.equals(d.getAttribute("name"))) {
                                 d.setAttribute("name", value);
                             }
                         }
                     });
-            if (!b.tabular || !o.tabular || !t.tabular) {
-                expression(id, b, o, t);
-                return;
-            }
-            new TableMerge(this, id, b, o, t).run();
         }
 
-        /** A decision that is not a table merges whole: whichever side changed it, or a conflict. */
+        /**
+         * A decision that is not a table merges whole: whichever side changed it, or a conflict. Its
+         * name is merged on its own, so a rename on one side never collides with an edit on the other.
+         */
         void expression(String id, DecisionTableReader.Table b, DecisionTableReader.Table o, DecisionTableReader.Table t) {
-            String bt = canonical(byId(baseDoc, id));
-            String ot = canonical(byId(out, id));
-            String tt = canonical(byId(theirsDoc, id));
+            String bt = canonicalWithoutName(byId(baseDoc, id));
+            String ot = canonicalWithoutName(byId(out, id));
+            String tt = canonicalWithoutName(byId(theirsDoc, id));
             if (ot.equals(tt) || tt.equals(bt)) {
                 return;
             }
@@ -254,25 +269,26 @@ public final class DmnMerger {
 
         // --- words -------------------------------------------------------------------------------
 
+        /** Three-way on a piece of text; the winner is always applied, so the caller need not know who held it. */
         void text(String decisionId, String ruleId, String columnId, String suffix, String what,
                   String b, String o, String t, Apply apply) {
+            String value;
             if (equalText(o, t) || equalText(t, b)) {
-                return;
+                value = o;
+            } else if (equalText(o, b)) {
+                value = t;
+            } else {
+                String cid = key(decisionId, ruleId, (columnId == null ? "" : columnId) + suffix);
+                Resolution r = chosen.get(cid);
+                value = r == Resolution.THEIRS ? t : o;
+                if (r == null) {
+                    conflicts.add(new MergeConflict(cid, MergeConflict.Kind.TEXT, MergeConflict.Tier.COSMETIC,
+                            decisionId, ruleId, columnId, what, b, o, t,
+                            MergeConflict.oursOrTheirs(String.valueOf(o), o, String.valueOf(t), t),
+                            "both sides changed this text; it does not affect evaluation"));
+                }
             }
-            if (equalText(o, b)) {
-                apply.to(t);
-                return;
-            }
-            String cid = key(decisionId, ruleId, (columnId == null ? "" : columnId) + suffix);
-            Resolution r = chosen.get(cid);
-            if (r == Resolution.THEIRS) {
-                apply.to(t);
-            } else if (r == null) {
-                conflicts.add(new MergeConflict(cid, MergeConflict.Kind.TEXT, MergeConflict.Tier.COSMETIC,
-                        decisionId, ruleId, columnId, what, b, o, t,
-                        MergeConflict.oursOrTheirs(String.valueOf(o), o, String.valueOf(t), t),
-                        "both sides changed this text; it does not affect evaluation"));
-            }
+            apply.to(value);
         }
 
         // --- connections ---------------------------------------------------------------------------
@@ -382,7 +398,7 @@ public final class DmnMerger {
                 if (t == null) {
                     continue;
                 }
-                for (DecisionTableReader.Column c : t.outputs) {
+                for (DecisionTableReader.Column c : t.results()) {
                     if (name.equals(c.expression)) {
                         columnId = c.id;
                     }
@@ -392,7 +408,7 @@ public final class DmnMerger {
             if (columnId == null || now == null) {
                 return null;
             }
-            for (DecisionTableReader.Column c : now.outputs) {
+            for (DecisionTableReader.Column c : now.results()) {
                 if (columnId.equals(c.id) && c.expression != null && !name.equals(c.expression)) {
                     return c.expression;
                 }
@@ -408,6 +424,12 @@ public final class DmnMerger {
             for (Element output : descendants(decision, "output")) {
                 if (from.equals(output.getAttribute("name"))) {
                     output.setAttribute("name", to);
+                }
+            }
+            // A decision that is not a table gives its variable.
+            for (Element variable : children(decision, "variable")) {
+                if (from.equals(variable.getAttribute("name"))) {
+                    variable.setAttribute("name", to);
                 }
             }
         }
@@ -459,35 +481,29 @@ public final class DmnMerger {
 
         // --- hit policy -------------------------------------------------------------------------
 
+        /** Policy and aggregation together decide how matches combine, so they merge as one value. */
         void hitPolicy() {
-            String result;
             if (equalText(o.hitPolicy, t.hitPolicy) || equalText(t.hitPolicy, b.hitPolicy)) {
                 return;
-            } else if (equalText(o.hitPolicy, b.hitPolicy)) {
-                result = t.hitPolicy;
-            } else {
+            }
+            if (!equalText(o.hitPolicy, b.hitPolicy)) {
                 String cid = key(id, null, "#hitPolicy");
                 Resolution r = m.chosen.get(cid);
-                if (r == Resolution.THEIRS) {
-                    result = t.hitPolicy;
-                } else {
-                    if (r == null) {
-                        m.conflicts.add(new MergeConflict(cid, MergeConflict.Kind.HIT_POLICY, MergeConflict.Tier.SEMANTIC,
-                                id, null, null, "hit policy of '" + name(b) + "'", b.hitPolicy, o.hitPolicy, t.hitPolicy,
-                                MergeConflict.oursOrTheirs(o.hitPolicy, o.hitPolicy, t.hitPolicy, t.hitPolicy),
-                                "both sides changed how matching rules combine"));
-                    }
+                if (r == null) {
+                    m.conflicts.add(new MergeConflict(cid, MergeConflict.Kind.HIT_POLICY, MergeConflict.Tier.SEMANTIC,
+                            id, null, null, "hit policy of '" + name(b) + "'", b.hitPolicy, o.hitPolicy, t.hitPolicy,
+                            MergeConflict.oursOrTheirs(o.hitPolicy, o.hitPolicy, t.hitPolicy, t.hitPolicy),
+                            "both sides changed how matching rules combine"));
+                }
+                if (r != Resolution.THEIRS) {
                     return;
                 }
             }
+            // Theirs wins: written as two attributes, never by splitting the combined text, since
+            // "RULE ORDER" and "OUTPUT ORDER" are single policies with a space in them.
             Element table = decisionTable();
-            String[] parts = result.split(" ");
-            table.setAttribute("hitPolicy", parts[0]);
-            if (parts.length > 1) {
-                table.setAttribute("aggregation", parts[1]);
-            } else {
-                table.removeAttribute("aggregation");
-            }
+            setOrRemove(table, "hitPolicy", t.policy);
+            setOrRemove(table, "aggregation", t.aggregation);
         }
 
         // --- columns ------------------------------------------------------------------------------
@@ -496,8 +512,8 @@ public final class DmnMerger {
             List<DecisionTableReader.Column> bc = output ? b.outputs : b.inputs;
             List<DecisionTableReader.Column> oc = output ? o.outputs : o.inputs;
             List<DecisionTableReader.Column> tc = output ? t.outputs : t.inputs;
-            int[] oFor = matchColumns(bc, oc);
-            int[] tFor = matchColumns(bc, tc);
+            int[] oFor = DmnDiffer.matchColumns(bc, oc, output);
+            int[] tFor = DmnDiffer.matchColumns(bc, tc, output);
             Set<Integer> oUsed = new HashSet<Integer>();
             Set<Integer> tUsed = new HashSet<Integer>();
             Map<Integer, Col> byOurs = new LinkedHashMap<Integer, Col>();
@@ -709,7 +725,8 @@ public final class DmnMerger {
 
         RuleMatch matchRules(DecisionTableReader.Table base, DecisionTableReader.Table side, String which) {
             RuleMatch match = new RuleMatch();
-            int[] colFor = matchColumns(base.inputs, side.inputs);
+            int[] colFor = DmnDiffer.matchColumns(base.inputs, side.inputs, false);
+            int[] outFor = DmnDiffer.matchColumns(base.outputs, side.outputs, true);
             Set<Integer> taken = new HashSet<Integer>();
             // By id: kept across every edit made in this editor.
             Map<String, Integer> sideIds = new HashMap<String, Integer>();
@@ -743,7 +760,7 @@ public final class DmnMerger {
                     continue;
                 }
                 for (int s = 0; s < side.rules.size(); s++) {
-                    if (taken.contains(s) || !similar(base.rules.get(r), side.rules.get(s))) {
+                    if (taken.contains(s) || !similar(base, base.rules.get(r), side, side.rules.get(s), colFor, outFor)) {
                         continue;
                     }
                     String cid = key(id, base.rules.get(r).id, "#match-" + which);
@@ -779,13 +796,14 @@ public final class DmnMerger {
                 DecisionTableReader.Rule or = oi == null ? null : o.rules.get(oi);
                 DecisionTableReader.Rule tr = ti == null ? null : t.rules.get(ti);
                 if (or == null && tr == null) {
+                    m.rulesRemoved++;
                     continue;
                 }
                 if (or == null || tr == null) {
                     boolean oursRemoved = or == null;
                     DecisionTableReader.Rule kept = oursRemoved ? tr : or;
                     if (sameRule(br, kept, all, oursRemoved)) {
-                        rulesRemovedOrKept(oursRemoved);
+                        m.rulesRemoved++;
                         continue; // removed on one side, untouched on the other
                     }
                     String cid = key(id, br.id, null);
@@ -802,9 +820,10 @@ public final class DmnMerger {
                                 "removed on one side, edited on the other"));
                     }
                     if (!keep) {
+                        m.rulesRemoved++;
                         continue;
                     }
-                    Row row = new Row(kept.id);
+                    Row row = new Row(kept.id, !oursRemoved, oursRemoved ? ti : oi);
                     row.description = kept.description;
                     for (Col col : all) {
                         String v = oursRemoved ? cell(t, tr, col, false) : cell(o, or, col, true);
@@ -813,8 +832,10 @@ public final class DmnMerger {
                     fromBase.put(r, row);
                     continue;
                 }
-                Row row = new Row(or.id);
+                Row row = new Row(or.id, true, oi);
                 for (Col col : all) {
+                    // Null only where that side has no such column; an emptied cell is "" and is a
+                    // change like any other, so it is never replaced by the base value.
                     String bv = cell(b, br, col, null);
                     String ov = cell(o, or, col, true);
                     String tv = cell(t, tr, col, false);
@@ -834,7 +855,7 @@ public final class DmnMerger {
                             m.conflicts.add(new MergeConflict(cid, MergeConflict.Kind.CELL, MergeConflict.Tier.SEMANTIC,
                                     id, br.id, col.ident(),
                                     "'" + label(col) + "' in rule " + (r + 1) + " of " + name(b) + whenText(br),
-                                    bv, o2, t2, MergeConflict.oursOrTheirs(String.valueOf(o2), o2, String.valueOf(t2), t2),
+                                    bv, o2, t2, MergeConflict.oursOrTheirs(cellText(col, o2), o2, cellText(col, t2), t2),
                                     "both sides changed this cell"));
                         }
                     }
@@ -858,16 +879,17 @@ public final class DmnMerger {
                 if (om.sideToBase.containsKey(s)) {
                     continue;
                 }
-                Row row = added(o, o.rules.get(s), all, true);
+                Row row = added(o, s, all, true);
                 oursAdded.add(row);
                 oursAddedAt.put(s, row);
+                m.rulesAdded++;
             }
             Map<Integer, Row> theirsAddedAt = new HashMap<Integer, Row>();
             for (int s = 0; s < t.rules.size(); s++) {
                 if (tm.sideToBase.containsKey(s)) {
                     continue;
                 }
-                Row theirsRow = added(t, t.rules.get(s), all, false);
+                Row theirsRow = added(t, s, all, false);
                 Row twin = null;
                 for (Row ours : oursAdded) {
                     if (conditionsOf(ours).equals(conditionsOf(theirsRow))) {
@@ -889,6 +911,7 @@ public final class DmnMerger {
                     twin.cells.putAll(theirsRow.cells);
                 } else if (res == Resolution.BOTH) {
                     theirsAddedAt.put(s, theirsRow);
+                    m.rulesAdded++;
                 } else if (res == null) {
                     m.conflicts.add(new MergeConflict(cid, MergeConflict.Kind.RULE_ADD_ADD, MergeConflict.Tier.SEMANTIC,
                             id, twin.id, null, "a new rule for " + conditionsOf(theirsRow) + " in '" + name(b) + "'",
@@ -901,10 +924,6 @@ public final class DmnMerger {
             }
 
             return order(om, tm, fromBase, oursAddedAt, theirsAddedAt);
-        }
-
-        void rulesRemovedOrKept(boolean oursRemoved) {
-            m.rulesRemoved++;
         }
 
         /** Rows in order: whichever side reordered the base rules decides; additions after their neighbour. */
@@ -988,12 +1007,15 @@ public final class DmnMerger {
             return x.equals(y);
         }
 
-        Row added(DecisionTableReader.Table side, DecisionTableReader.Rule rule, List<Col> all, boolean ours) {
-            Row row = new Row(rule.id);
+        Row added(DecisionTableReader.Table side, int index, List<Col> all, boolean ours) {
+            DecisionTableReader.Rule rule = side.rules.get(index);
+            Row row = new Row(rule.id, ours, index);
             row.description = rule.description;
             for (Col col : all) {
+                // A column only the other side has is left empty: it matches anything as a condition
+                // and gives no value as a result — never the text "null", which is a value.
                 String v = cell(side, rule, col, ours);
-                row.cells.put(col, v == null ? (col.output ? "null" : WILDCARD) : v);
+                row.cells.put(col, v == null ? "" : v);
             }
             return row;
         }
@@ -1025,13 +1047,17 @@ public final class DmnMerger {
             return sb.toString();
         }
 
-        /** A rule's value in a merged column on one side; null when that side has no such column. */
+        /**
+         * A rule's value in a merged column on one side. Null means only "that side has no such
+         * column" (so the base value stands in); an empty cell is "", a value like any other.
+         */
         String cell(DecisionTableReader.Table side, DecisionTableReader.Rule rule, Col col, Boolean ours) {
             int index = ours == null ? col.bi : (ours ? col.oi : col.ti);
             if (index < 0 || rule == null) {
                 return null;
             }
-            return at(col.output ? rule.outputEntries : rule.inputEntries, index);
+            String value = at(col.output ? rule.outputEntries : rule.inputEntries, index);
+            return value == null ? "" : value;
         }
 
         boolean sameRule(DecisionTableReader.Rule base, DecisionTableReader.Rule kept, List<Col> all, boolean keptIsTheirs) {
@@ -1053,87 +1079,128 @@ public final class DmnMerger {
             return tables.get(0);
         }
 
-        void write(List<Row> rows) {
-            Element table = decisionTable();
-            String ns = table.getNamespaceURI();
-            List<Node> old = new ArrayList<Node>();
-            NodeList children = table.getChildNodes();
-            for (int i = 0; i < children.getLength(); i++) {
-                Node n = children.item(i);
-                if (n instanceof Element) {
-                    String local = n.getLocalName();
-                    if ("input".equals(local) || "output".equals(local) || "rule".equals(local)) {
-                        old.add(n);
-                    }
-                }
-            }
-            Map<String, Element> keptColumns = new HashMap<String, Element>();
-            for (Node n : old) {
-                keptColumns.put(((Element) n).getAttribute("id"), (Element) n);
-                table.removeChild(n);
-            }
-            for (Col col : inputs) {
-                table.appendChild(columnElement(col, keptColumns));
-            }
-            for (Col col : outputs) {
-                table.appendChild(columnElement(col, keptColumns));
-            }
-            Set<String> usedIds = new HashSet<String>();
-            for (Row row : rows) {
-                Element rule = m.out.createElementNS(ns, prefixed(table, "rule"));
-                String ruleId = row.id == null || !usedIds.add(row.id) ? "Rule_" + Integer.toHexString(System.identityHashCode(row)) : row.id;
-                usedIds.add(ruleId);
-                rule.setAttribute("id", ruleId);
-                if (row.description != null && !row.description.isEmpty()) {
-                    Element description = m.out.createElementNS(ns, prefixed(table, "description"));
-                    description.setTextContent(row.description);
-                    rule.appendChild(description);
-                }
-                for (Col col : inputs) {
-                    rule.appendChild(entry(table, ns, "inputEntry", ruleId + "_" + col.ident(), row.cells.get(col), WILDCARD));
-                }
-                for (Col col : outputs) {
-                    rule.appendChild(entry(table, ns, "outputEntry", ruleId + "_" + col.ident(), row.cells.get(col), "null"));
-                }
-                table.appendChild(rule);
-            }
+        Element theirsDecisionTable() {
+            return descendants(byId(m.theirsDoc, id), "decisionTable").get(0);
         }
 
-        Element entry(Element table, String ns, String kind, String entryId, String value, String empty) {
-            Element entry = m.out.createElementNS(ns, prefixed(table, kind));
-            entry.setAttribute("id", entryId.replaceAll("[^A-Za-z0-9_.-]", "_"));
-            Element text = m.out.createElementNS(ns, prefixed(table, "text"));
-            text.setTextContent(value == null ? empty : value);
-            entry.appendChild(text);
+        /**
+         * Writes the merged columns and rules into ours' table, editing what is there rather than
+         * rebuilding it: an element ours already has is kept (ids, expression languages, extension
+         * elements and all) and only the attributes, cells and positions that differ are changed; what
+         * only theirs has is copied over whole. A table nobody changed comes out as it went in.
+         */
+        void write(List<Row> rows) {
+            Element table = decisionTable();
+            Element theirsTable = theirsDecisionTable();
+            // Ours' elements by position, which is how the reader numbered columns and rules.
+            List<Element> oursInputs = children(table, "input");
+            List<Element> oursOutputs = children(table, "output");
+            List<Element> oursRules = children(table, "rule");
+            List<Element> theirsInputs = children(theirsTable, "input");
+            List<Element> theirsOutputs = children(theirsTable, "output");
+            List<Element> theirsRules = children(theirsTable, "rule");
+
+            List<Element> columns = new ArrayList<Element>();
+            for (Col col : inputs) {
+                columns.add(columnElement(col, oursInputs, theirsInputs));
+            }
+            for (Col col : outputs) {
+                columns.add(columnElement(col, oursOutputs, theirsOutputs));
+            }
+            List<Element> oursColumns = new ArrayList<Element>(oursInputs);
+            oursColumns.addAll(oursOutputs);
+            arrange(table, oursColumns, columns,
+                    firstChildOtherThan(table, "description", "extensionElements", "input", "output"));
+
+            List<Element> rules = new ArrayList<Element>();
+            for (Row row : rows) {
+                rules.add(ruleElement(row, oursRules, theirsRules));
+            }
+            arrange(table, oursRules, rules, null);
+        }
+
+        Element ruleElement(Row row, List<Element> oursRules, List<Element> theirsRules) {
+            Element rule = row.fromOurs
+                    ? oursRules.get(row.index)
+                    : (Element) m.out.importNode(theirsRules.get(row.index), true);
+            description(rule, row.description);
+            List<Element> inputEntries = children(rule, "inputEntry");
+            List<Element> outputEntries = children(rule, "outputEntry");
+            List<Element> entries = new ArrayList<Element>();
+            for (Col col : inputs) {
+                entries.add(entry(rule, inputEntries, row.fromOurs ? col.oi : col.ti, "inputEntry", col, row.cells.get(col)));
+            }
+            for (Col col : outputs) {
+                entries.add(entry(rule, outputEntries, row.fromOurs ? col.oi : col.ti, "outputEntry", col, row.cells.get(col)));
+            }
+            List<Element> current = new ArrayList<Element>(inputEntries);
+            current.addAll(outputEntries);
+            arrange(rule, current, entries,
+                    firstChildOtherThan(rule, "description", "extensionElements", "inputEntry", "outputEntry"));
+            return rule;
+        }
+
+        /** The rule's entry for a column, its text set only if it differs; a column new to this rule gets a new entry. */
+        Element entry(Element rule, List<Element> existing, int index, String kind, Col col, String value) {
+            String wanted = value == null ? "" : value;
+            Element entry = index >= 0 && index < existing.size() ? existing.get(index) : null;
+            if (entry == null) {
+                entry = m.out.createElementNS(rule.getNamespaceURI(), prefixed(rule, kind));
+                // Deterministic: the same merge writes the same ids. Clashes are settled by uniqueIds.
+                entry.setAttribute("id", (rule.getAttribute("id") + "_" + col.ident()).replaceAll("[^A-Za-z0-9_.-]", "_"));
+            }
+            Element text = firstChild(entry, "text");
+            if (text == null) {
+                text = m.out.createElementNS(entry.getNamespaceURI(), prefixed(entry, "text"));
+                entry.appendChild(text);
+            }
+            if (!wanted.equals(text.getTextContent().trim())) {
+                text.setTextContent(wanted);
+            }
             return entry;
         }
 
-        Element columnElement(Col col, Map<String, Element> keptColumns) {
-            Element source = col.ours != null ? keptColumns.get(col.ours.id) : null;
-            Element element;
-            if (source != null) {
-                element = source;
-            } else {
-                Element theirsElement = byId(m.theirsDoc, col.theirs.id);
-                element = (Element) m.out.importNode(theirsElement, true);
+        void description(Element rule, String wanted) {
+            Element description = firstChild(rule, "description");
+            if (equalText(description == null ? null : description.getTextContent(), wanted)) {
+                return;
             }
-            if (col.label == null || col.label.isEmpty()) {
-                element.removeAttribute("label");
-            } else {
-                element.setAttribute("label", col.label);
+            if (wanted == null || wanted.trim().isEmpty()) {
+                detach(description);
+                return;
+            }
+            if (description == null) {
+                description = m.out.createElementNS(rule.getNamespaceURI(), prefixed(rule, "description"));
+                List<Element> none = Collections.emptyList();
+                arrange(rule, none, Collections.singletonList(description), firstElementChild(rule));
+            }
+            description.setTextContent(wanted);
+        }
+
+        /** Ours' column element (or theirs', copied in), with what the merge decided set where it differs. */
+        Element columnElement(Col col, List<Element> oursElements, List<Element> theirsElements) {
+            Element element = col.oi >= 0
+                    ? oursElements.get(col.oi)
+                    : (Element) m.out.importNode(theirsElements.get(col.ti), true);
+            if (!equalText(element.getAttribute("label"), col.label)) {
+                setOrRemove(element, "label", col.label);
             }
             if (col.output) {
-                if (col.key != null) {
+                if (col.key != null && !col.key.equals(element.getAttribute("name"))) {
                     element.setAttribute("name", col.key);
                 }
-                setOrRemove(element, "typeRef", col.typeRef);
+                if (!equalText(element.getAttribute("typeRef"), col.typeRef)) {
+                    setOrRemove(element, "typeRef", col.typeRef);
+                }
             } else {
-                List<Element> expressions = descendants(element, "inputExpression");
-                if (!expressions.isEmpty()) {
-                    setOrRemove(expressions.get(0), "typeRef", col.typeRef);
-                    List<Element> texts = descendants(expressions.get(0), "text");
-                    if (!texts.isEmpty() && col.key != null) {
-                        texts.get(0).setTextContent(col.key);
+                Element expression = firstChild(element, "inputExpression");
+                if (expression != null) {
+                    if (!equalText(expression.getAttribute("typeRef"), col.typeRef)) {
+                        setOrRemove(expression, "typeRef", col.typeRef);
+                    }
+                    Element text = firstChild(expression, "text");
+                    if (text != null && col.key != null && !col.key.equals(text.getTextContent().trim())) {
+                        text.setTextContent(col.key);
                     }
                 }
             }
@@ -1177,11 +1244,18 @@ public final class DmnMerger {
 
     private static final class Row {
         final String id;
+        /** Whose rule element the merged rule is written into: ours, edited in place, or theirs, copied in. */
+        final boolean fromOurs;
+        /** That rule's position on its side. */
+        final int index;
         String description;
+        /** Every merged column's value; "" is an empty cell. */
         final Map<Col, String> cells = new LinkedHashMap<Col, String>();
 
-        Row(String id) {
+        Row(String id, boolean fromOurs, int index) {
             this.id = id;
+            this.fromOurs = fromOurs;
+            this.index = index;
         }
     }
 
@@ -1207,35 +1281,6 @@ public final class DmnMerger {
 
     // --- helpers ---------------------------------------------------------------------------------
 
-    /** For each base column, the index of the same column on the side (by id, then by key), or -1. */
-    private static int[] matchColumns(List<DecisionTableReader.Column> base, List<DecisionTableReader.Column> side) {
-        int[] result = new int[base.size()];
-        Arrays.fill(result, -1);
-        Set<Integer> taken = new HashSet<Integer>();
-        for (int i = 0; i < base.size(); i++) {
-            for (int j = 0; j < side.size(); j++) {
-                if (!taken.contains(j) && base.get(i).id != null && base.get(i).id.equals(side.get(j).id)) {
-                    result[i] = j;
-                    taken.add(j);
-                    break;
-                }
-            }
-        }
-        for (int i = 0; i < base.size(); i++) {
-            if (result[i] >= 0) {
-                continue;
-            }
-            for (int j = 0; j < side.size(); j++) {
-                if (!taken.contains(j) && same(columnKey(base.get(i)), columnKey(side.get(j)))) {
-                    result[i] = j;
-                    taken.add(j);
-                    break;
-                }
-            }
-        }
-        return result;
-    }
-
     private static String conditions(DecisionTableReader.Rule rule, DecisionTableReader.Table table, int[] colFor, boolean isBase) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < colFor.length; i++) {
@@ -1248,31 +1293,62 @@ public final class DmnMerger {
         return sb.toString();
     }
 
-    private static boolean similar(DecisionTableReader.Rule a, DecisionTableReader.Rule b) {
-        List<String> left = new ArrayList<String>(a.inputEntries);
-        left.addAll(a.outputEntries);
-        List<String> right = new ArrayList<String>(b.inputEntries);
-        right.addAll(b.outputEntries);
-        int size = Math.max(left.size(), right.size());
-        if (size == 0) {
-            return false;
-        }
-        int equal = 0;
-        for (int i = 0; i < Math.min(left.size(), right.size()); i++) {
-            if (same(left.get(i), right.get(i))) {
-                equal++;
+    /**
+     * Whether two rules are alike enough to be one rule edited: at least half of the cells agree, with
+     * cells compared column by column as {@link DmnDiffer} aligns them (a column only one side has
+     * counts against, unless its cell matches anything). Comparing by position would call rules
+     * unrelated, or related, just because a column moved.
+     */
+    private static boolean similar(DecisionTableReader.Table baseTable, DecisionTableReader.Rule a,
+                                   DecisionTableReader.Table sideTable, DecisionTableReader.Rule b,
+                                   int[] inFor, int[] outFor) {
+        int[] counts = new int[2]; // equal, total
+        alignedCells(a.inputEntries, baseTable.inputs.size(), b.inputEntries, sideTable.inputs.size(), inFor, counts);
+        alignedCells(a.outputEntries, baseTable.outputs.size(), b.outputEntries, sideTable.outputs.size(), outFor, counts);
+        return counts[1] > 0 && counts[0] * 2 >= counts[1];
+    }
+
+    private static void alignedCells(List<String> base, int baseColumns, List<String> side, int sideColumns,
+                                     int[] sideFor, int[] counts) {
+        boolean[] sideSeen = new boolean[sideColumns];
+        for (int i = 0; i < baseColumns; i++) {
+            int j = i < sideFor.length ? sideFor[i] : -1;
+            if (j >= 0) {
+                sideSeen[j] = true;
+            }
+            counts[1]++;
+            if (same(at(base, i), j >= 0 ? at(side, j) : null)) {
+                counts[0]++;
             }
         }
-        return equal * 2 >= size;
+        for (int j = 0; j < sideColumns; j++) {
+            if (!sideSeen[j]) {
+                counts[1]++;
+                if (same(null, at(side, j))) {
+                    counts[0]++;
+                }
+            }
+        }
     }
 
     private static boolean sameDecision(DecisionTableReader.Table a, DecisionTableReader.Table b) {
         return summary(a).equals(summary(b)) && equalText(a.decisionName, b.decisionName);
     }
 
-    /** Everything that matters about a table, as one comparable string. */
+    /**
+     * Everything that matters about a decision, as one comparable string. For one that is not a
+     * table, that is its expression and what it gives: without them an edited expression would
+     * compare equal, and a delete on the other side would win silently.
+     */
     private static String summary(DecisionTableReader.Table t) {
         StringBuilder sb = new StringBuilder();
+        if (!t.tabular) {
+            sb.append("expression ").append(DmnDiffer.normalize(t.expression)).append(" gives ");
+            if (t.variable != null) {
+                sb.append(t.variable.expression).append(':').append(t.variable.typeRef);
+            }
+            sb.append("; ");
+        }
         sb.append(t.hitPolicy).append(" in[");
         for (DecisionTableReader.Column c : t.inputs) {
             sb.append(c.expression).append(':').append(c.typeRef).append(':').append(c.label).append(',');
@@ -1320,6 +1396,14 @@ public final class DmnMerger {
         return c.label != null && !c.label.isEmpty() ? c.label : String.valueOf(c.key);
     }
 
+    /** A cell as a choice reads: an empty condition matches anything, an empty result gives nothing. */
+    private static String cellText(Col c, String value) {
+        if (!WILDCARD.equals(DmnDiffer.normalize(value))) {
+            return value;
+        }
+        return c.output ? "(empty)" : "any";
+    }
+
     private static String name(DecisionTableReader.Table t) {
         return t == null ? "?" : (t.decisionName != null ? t.decisionName : t.decisionId);
     }
@@ -1331,7 +1415,7 @@ public final class DmnMerger {
     private static String uniqueName(Map<String, DecisionTableReader.Table> tables, String wanted) {
         Set<String> names = new HashSet<String>();
         for (DecisionTableReader.Table t : tables.values()) {
-            for (DecisionTableReader.Column c : t.outputs) {
+            for (DecisionTableReader.Column c : t.results()) {
                 names.add(c.expression);
             }
         }
@@ -1343,11 +1427,11 @@ public final class DmnMerger {
         return candidate;
     }
 
-    /** Result name to the tables giving it, in document order. */
+    /** Result name to the decisions giving it (a table's outputs, a literal's variable), in document order. */
     private static Map<String, List<String>> givers(Map<String, DecisionTableReader.Table> tables) {
         Map<String, List<String>> givers = new LinkedHashMap<String, List<String>>();
         for (DecisionTableReader.Table t : tables.values()) {
-            for (DecisionTableReader.Column c : t.outputs) {
+            for (DecisionTableReader.Column c : t.results()) {
                 if (c.expression == null) {
                     continue;
                 }
@@ -1425,6 +1509,16 @@ public final class DmnMerger {
         }
     }
 
+    /** A decision as comparable text, its name left out: the name merges on its own, as words. */
+    private static String canonicalWithoutName(Element decision) {
+        if (decision == null) {
+            return "";
+        }
+        Element copy = (Element) decision.cloneNode(true);
+        copy.removeAttribute("name");
+        return canonical(copy);
+    }
+
     private static String canonical(Element element) {
         if (element == null) {
             return "";
@@ -1473,14 +1567,148 @@ public final class DmnMerger {
     }
 
     private static Node firstChildNamed(Element parent, String localName) {
+        return firstChild(parent, localName);
+    }
+
+    /** Direct children with this local name, in document order. */
+    static List<Element> children(Element parent, String localName) {
+        List<Element> result = new ArrayList<Element>();
         NodeList children = parent.getChildNodes();
         for (int i = 0; i < children.getLength(); i++) {
             Node n = children.item(i);
             if (n instanceof Element && localName.equals(n.getLocalName())) {
-                return n;
+                result.add((Element) n);
+            }
+        }
+        return result;
+    }
+
+    static Element firstChild(Element parent, String localName) {
+        List<Element> found = children(parent, localName);
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    private static Element firstElementChild(Element parent) {
+        for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (n instanceof Element) {
+                return (Element) n;
             }
         }
         return null;
+    }
+
+    /** The first child element whose name is none of these: where a run of those elements ends. */
+    private static Element firstChildOtherThan(Element parent, String... localNames) {
+        List<String> names = Arrays.asList(localNames);
+        for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (n instanceof Element && !names.contains(n.getLocalName())) {
+                return (Element) n;
+            }
+        }
+        return null;
+    }
+
+    private static Element nextElementSibling(Node node) {
+        for (Node n = node.getNextSibling(); n != null; n = n.getNextSibling()) {
+            if (n instanceof Element) {
+                return (Element) n;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isBlankText(Node n) {
+        return n != null && n.getNodeType() == Node.TEXT_NODE && n.getNodeValue().trim().isEmpty();
+    }
+
+    /** Removes an element together with the indentation in front of it. */
+    static void detach(Element element) {
+        if (element == null || element.getParentNode() == null) {
+            return;
+        }
+        Node parent = element.getParentNode();
+        Node before = element.getPreviousSibling();
+        if (isBlankText(before)) {
+            parent.removeChild(before);
+        }
+        parent.removeChild(element);
+    }
+
+    /** The line break and indentation used in front of children of this parent, or null when it has none. */
+    private static String indentOf(Element parent, List<Element> current, Node end) {
+        List<Node> probes = new ArrayList<Node>(current);
+        probes.add(end);
+        probes.add(firstElementChild(parent));
+        for (Node probe : probes) {
+            if (probe != null && probe.getParentNode() == parent && isBlankText(probe.getPreviousSibling())) {
+                String ws = probe.getPreviousSibling().getNodeValue();
+                int lastBreak = ws.lastIndexOf('\n');
+                return lastBreak >= 0 ? ws.substring(lastBreak) : ws;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Makes {@code desired} the parent's run of these elements, in this order, moving only what is out
+     * of place: elements of {@code current} not wanted any more are removed, new ones inserted and
+     * moved ones moved, each with its neighbours' indentation. A run already in order is not touched.
+     *
+     * @param current the run as it stands, in document order
+     * @param end     the node the run ends before, used when the run is empty; null for the end of the parent
+     */
+    static void arrange(Element parent, List<Element> current, List<Element> desired, Node end) {
+        String indent = indentOf(parent, current, end);
+        Set<Element> wanted = Collections.newSetFromMap(new java.util.IdentityHashMap<Element, Boolean>());
+        wanted.addAll(desired);
+        Element first = null;
+        for (Element e : current) {
+            if (!wanted.contains(e)) {
+                detach(e);
+            } else if (first == null) {
+                first = e;
+            }
+        }
+        Element previous = null;
+        for (Element element : desired) {
+            boolean inPlace = previous == null ? element == first : nextElementSibling(previous) == element;
+            if (!inPlace) {
+                if (element.getParentNode() == parent) {
+                    detach(element);
+                }
+                if (previous != null) {
+                    insertAfter(parent, previous, element, indent);
+                } else {
+                    insertBefore(parent, first != null ? first : end, element, indent);
+                }
+            }
+            previous = element;
+        }
+    }
+
+    private static void insertAfter(Node parent, Node previous, Element element, String indent) {
+        Node next = previous.getNextSibling();
+        if (indent != null) {
+            parent.insertBefore(parent.getOwnerDocument().createTextNode(indent), next);
+        }
+        parent.insertBefore(element, next);
+    }
+
+    /** Before {@code next}; with no next, after the parent's last element, ahead of its closing indentation. */
+    private static void insertBefore(Node parent, Node next, Element element, String indent) {
+        if (next != null) {
+            parent.insertBefore(element, next);
+            if (indent != null) {
+                parent.insertBefore(parent.getOwnerDocument().createTextNode(indent), next);
+            }
+            return;
+        }
+        Node last = parent.getLastChild();
+        Node at = isBlankText(last) ? last : null;
+        if (indent != null) {
+            parent.insertBefore(parent.getOwnerDocument().createTextNode(indent), at);
+        }
+        parent.insertBefore(element, at);
     }
 
     /**

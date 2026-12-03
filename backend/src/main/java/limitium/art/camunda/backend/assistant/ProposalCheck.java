@@ -4,11 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import limitium.art.camunda.backend.service.TestExecutionService;
 import limitium.art.camunda.evaluator.DmnEvaluator;
-import limitium.art.camunda.evaluator.testspec.ChainScope;
-import org.camunda.bpm.dmn.engine.DmnDecisionResult;
-import org.camunda.bpm.engine.variable.VariableMap;
-import org.camunda.bpm.engine.variable.Variables;
+import limitium.art.camunda.evaluator.Evaluation;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -51,17 +49,26 @@ public class ProposalCheck {
         }
     }
 
+    /**
+     * Evaluates on the caller's thread with no time limit. Only for callers that do not pass the
+     * application's {@link TestExecutionService}, whose evaluations are bounded.
+     */
     private final JsonNode context;
     private final String dmnXml;
+    private final TestExecutionService evaluations;
 
     /**
-     * @param context what the table screen sent: {@code tables[]} with their columns, rules and test columns
-     * @param dmnXml  the file as it is on screen, to run test cases against; may be null
+     * @param context     what the table screen sent: {@code tables[]} with their columns, rules and test columns
+     * @param dmnXml      the file as it is on screen, to run test cases against; may be null
+     * @param evaluations where every cell, rule and case is evaluated: the application's, so an
+     *                    expression that never ends is stopped at its time limit
      */
-    public ProposalCheck(JsonNode context, String dmnXml) {
+    public ProposalCheck(JsonNode context, String dmnXml, TestExecutionService evaluations) {
         this.context = context;
         this.dmnXml = dmnXml;
+        this.evaluations = evaluations;
     }
+
 
     public Outcome check(JsonNode proposal) {
         List<String> problems = new ArrayList<>();
@@ -278,7 +285,6 @@ public class ProposalCheck {
 
     private static final String PROPOSED = "AssistantProposedRule";
     private static final Object UNKNOWN = new Object();
-    private static final java.util.regex.Pattern RULE_ID = java.util.regex.Pattern.compile("DmnEvaluatedDecisionRuleImpl\\{id='([^']+)'");
     private static final String NUM = "-?\\d+(?:\\.\\d+)?";
 
     /**
@@ -312,7 +318,7 @@ public class ProposalCheck {
             return null;
         }
         String given = describe(values);
-        Reach reach = run(placed, decision, policy, PROPOSED, values);
+        Reach reach = run(evaluations, placed, decision, policy, PROPOSED, values);
         if (reach == null) {
             return null;
         }
@@ -343,31 +349,32 @@ public class ProposalCheck {
 
     /**
      * The table run with values the target rule matches. Under first-match, an earlier rule taking
-     * them is in its way; under unique or any, another rule matching them too (the engine names it in
-     * its refusal). Null when nothing is in the way.
+     * them is in its way; under unique or any, another rule matching them too (the engine names the
+     * rules when it refuses them). Null when nothing is in the way, or the table cannot be run.
      */
-    private static Reach run(String xml, String decision, String policy, String target, Map<String, Object> values) {
-        DmnEvaluator evaluator = new DmnEvaluator();
-        evaluator.setCollectCoverage(true);
+    private static Reach run(TestExecutionService evaluations, String xml, String decision, String policy, String target,
+                             Map<String, Object> values) {
+        Evaluation evaluation;
         try {
-            VariableMap vars = Variables.createVariables();
-            values.forEach(vars::putValue);
-            String scoped = ChainScope.cutXml(xml, decision, values.keySet());
-            evaluator.loadRuleFromString(scoped, decision).evaluate(vars);
-        } catch (RuntimeException e) {
-            java.util.regex.Matcher m = RULE_ID.matcher(rootMessage(e));
+            evaluation = evaluations.evaluate(xml, decision, values);
+        } catch (DmnEvaluator.DmnHitPolicyViolationException e) {
+            if ("FIRST".equals(policy) || !decision.equals(e.decisionKey)) {
+                return null;
+            }
             List<String> others = new ArrayList<>();
-            while (m.find()) {
-                if (!target.equals(m.group(1)) && !others.contains(m.group(1))) {
-                    others.add(m.group(1));
+            for (String id : e.ruleIds) {
+                if (!target.equals(id) && !others.contains(id)) {
+                    others.add(id);
                 }
             }
-            return others.isEmpty() || "FIRST".equals(policy) ? null : new Reach(others);
+            return others.isEmpty() ? null : new Reach(others);
+        } catch (RuntimeException e) {
+            return null;
         }
         if ("FIRST".equals(policy)) {
-            for (DmnEvaluator.CoverageEvent event : evaluator.getCoverageEvents()) {
-                if (decision.equals(event.decisionKey) && !target.equals(event.ruleId)) {
-                    return new Reach(List.of(event.ruleId));
+            for (String rule : evaluation.matchedRules(decision)) {
+                if (!target.equals(rule)) {
+                    return new Reach(List.of(rule));
                 }
             }
         }
@@ -377,9 +384,10 @@ public class ProposalCheck {
     /**
      * Whether a rule already in a table can apply, as the review asks of every rule a change added or
      * changed: "rule 6 never applies: rule 5 (…) matches its cases first". Null when it applies, or
-     * when the values it matches cannot be read off its cells.
+     * when the values it matches cannot be read off its cells. Evaluated where {@code evaluations}
+     * evaluates, within its time limit.
      */
-    public static String reach(String xml, String decision, String ruleId) {
+    public static String reach(String xml, String decision, String ruleId, TestExecutionService evaluations) {
         try {
             javax.xml.parsers.DocumentBuilderFactory factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
@@ -420,7 +428,7 @@ public class ProposalCheck {
                 }
                 values.put(name, v);
             }
-            Reach reach = run(xml, decision, policy, ruleId, values);
+            Reach reach = run(evaluations, xml, decision, policy, ruleId, values);
             if (reach == null) {
                 return null;
             }
@@ -609,16 +617,14 @@ public class ProposalCheck {
                         + "<output id=\"o\" name=\"" + attr(name) + "\" typeRef=\"" + attr(output.path("type").asText("string")) + "\"/>",
                 "<inputEntry id=\"ce\"><text>-</text></inputEntry><outputEntry id=\"co\"><text>" + text(cell) + "</text></outputEntry>");
         try {
-            VariableMap vars = Variables.createVariables();
-            sample.forEach(vars::putValue);
-            DmnDecisionResult r = new DmnEvaluator().loadRuleFromString(xml, "check").evaluate(vars);
-            Object value = r.getResultList().isEmpty() ? null : r.getResultList().get(0).get(name);
+            List<Map<String, Object>> results = evaluations.evaluate(xml, "check", sample).result().getResultList();
+            Object value = results.isEmpty() ? null : results.get(0).get(name);
             if (value == null && !"null".equals(cell.trim())) {
                 return "it gives no value; text goes in double quotes, like `\"" + cell.replace("\"", "") + "\"`";
             }
             return null;
         } catch (RuntimeException e) {
-            return plain(rootMessage(e));
+            return plain(TestExecutionService.rootMessage(e));
         }
     }
 
@@ -660,15 +666,13 @@ public class ProposalCheck {
                 + "</decisionTable></decision></definitions>";
     }
 
-    private static String evaluate(String xml, Map<String, Object> sample) {
+    /** Null when the engine evaluates the table, matching or not; its refusal in words otherwise. */
+    private String evaluate(String xml, Map<String, Object> sample) {
         try {
-            VariableMap vars = Variables.createVariables();
-            sample.forEach(vars::putValue);
-            new DmnEvaluator().loadRuleFromString(xml, "check").evaluate(vars);
+            evaluations.evaluate(xml, "check", sample);
             return null;
         } catch (RuntimeException e) {
-            String message = rootMessage(e);
-            return message.startsWith("No rules matched") ? null : plain(message);
+            return plain(TestExecutionService.rootMessage(e));
         }
     }
 
@@ -781,7 +785,7 @@ public class ProposalCheck {
     /** What the table gives for the case now, and whether that is what the case expects. */
     private ObjectNode runToday(String decision, ObjectNode given, ObjectNode expect) {
         ObjectNode today = JSON.createObjectNode();
-        Map<String, Object> values = JSON.convertValue(given, LinkedHashMap.class);
+        Map<String, Object> values = JSON.convertValue(given, new com.fasterxml.jackson.core.type.TypeReference<LinkedHashMap<String, Object>>() { });
         // What the case does not supply is none, as when the tests run.
         for (JsonNode v : context.path("tables")) {
             if (v.path("id").asText().equals(decision)) {
@@ -789,43 +793,38 @@ public class ProposalCheck {
             }
         }
         try {
-            VariableMap vars = Variables.createVariables();
-            values.forEach(vars::putValue);
-            String scoped = ChainScope.cutXml(dmnXml, decision, given.properties().stream().map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
-            DmnEvaluator evaluator = new DmnEvaluator();
-            evaluator.setCollectCoverage(true);
-            DmnDecisionResult r = evaluator.loadRuleFromString(scoped, decision).evaluate(vars);
+            // The values a case supplies decide what runs; the ones it leaves out are none.
+            Evaluation evaluation = evaluations.evaluate(dmnXml, decision, values);
+            List<Map<String, Object>> results = evaluation.result().getResultList();
             // Which of the table's rules the case reaches, by their numbers on screen.
             List<String> order = ruleIds(decision);
             ArrayNode reached = today.putArray("rules");
-            for (DmnEvaluator.CoverageEvent event : evaluator.getCoverageEvents()) {
-                if (decision.equals(event.decisionKey) && order.contains(event.ruleId)) {
-                    reached.add(order.indexOf(event.ruleId) + 1);
+            for (String rule : evaluation.matchedRules(decision)) {
+                if (order.contains(rule)) {
+                    reached.add(order.indexOf(rule) + 1);
                 }
             }
             ArrayNode rows = today.putArray("results");
-            boolean agrees = !r.getResultList().isEmpty();
-            for (Map<String, Object> entry : r.getResultList()) {
+            boolean agrees = !results.isEmpty();
+            for (Map<String, Object> entry : results) {
                 rows.add(JSON.valueToTree(new LinkedHashMap<>(entry)));
             }
             for (Iterator<Map.Entry<String, JsonNode>> it = expect.fields(); it.hasNext(); ) {
                 Map.Entry<String, JsonNode> e = it.next();
                 boolean found = false;
-                for (Map<String, Object> entry : r.getResultList()) {
+                for (Map<String, Object> entry : results) {
                     found |= same(entry.get(e.getKey()), e.getValue());
                 }
                 agrees &= found;
             }
             today.put("agrees", agrees);
+            if (!evaluation.matched()) {
+                today.put("noMatch", true);
+            }
         } catch (RuntimeException e) {
-            String message = rootMessage(e);
             today.putArray("results");
             today.put("agrees", false);
-            if (message.startsWith("No rules matched")) {
-                today.put("noMatch", true);
-            } else {
-                today.put("error", plain(message));
-            }
+            today.put("error", plain(TestExecutionService.rootMessage(e)));
         }
         return today;
     }
@@ -918,15 +917,6 @@ public class ProposalCheck {
     /** A test value is a value: a number written as text stays text only if it is not a number. */
     private static JsonNode value(JsonNode v) {
         return v == null ? JSON.nullNode() : v;
-    }
-
-    private static String rootMessage(Throwable e) {
-        Throwable t = e;
-        while (t.getCause() != null && t.getCause() != t) {
-            t = t.getCause();
-        }
-        String message = e.getMessage() != null && e.getMessage().startsWith("No rules matched") ? e.getMessage() : t.getMessage();
-        return message == null ? e.getClass().getSimpleName() : message;
     }
 
     /** The engine's words, with the hint that fixes the usual mistake. */

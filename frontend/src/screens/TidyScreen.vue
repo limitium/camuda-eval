@@ -28,12 +28,12 @@
             <input v-model="chosen[item.id]" type="checkbox" class="m-0 size-4 accent-ink" />
             <span class="grid min-w-0 gap-0.5">
               <span class="flex min-w-0 items-center gap-2 font-semibold" :class="chosen[item.id] ? '' : 'text-ink-3'">
-                <LineBullet :line="lineOf(item)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(item), app.info.mainBranch)" />
+                <LineBullet :line="lineOf(item)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(item)" />
                 <span class="truncate">{{ title(item) }}</span>
               </span>
               <span class="text-sm" :class="chosen[item.id] ? 'text-ink-2' : 'text-ink-3'">{{ why(item) }}</span>
             </span>
-            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">{{ item.lastMessage ? `“${plainMessage(item.lastMessage, app.info.mainBranch)}”` : '' }}</span>
+            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">{{ item.lastMessage ? `“${plainMessage(item.lastMessage)}”` : '' }}</span>
             <span class="text-right text-xs whitespace-nowrap text-ink-3">{{ whenText(item.lastActivity) }}</span>
           </label>
         </div>
@@ -56,12 +56,12 @@
             <span class="state state-needs" aria-hidden="true"></span>
             <span class="grid min-w-0 gap-0.5">
               <span class="flex min-w-0 items-center gap-2 font-semibold">
-                <LineBullet :line="lineOf(item)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(item), app.info.mainBranch)" />
+                <LineBullet :line="lineOf(item)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(item)" />
                 <span class="truncate">{{ title(item) }}</span>
               </span>
               <span class="text-sm text-needs-ink">{{ why(item) }}</span>
             </span>
-            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">{{ item.lastMessage ? `“${plainMessage(item.lastMessage, app.info.mainBranch)}”` : '' }}</span>
+            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">{{ item.lastMessage ? `“${plainMessage(item.lastMessage)}”` : '' }}</span>
             <span class="text-right text-xs whitespace-nowrap text-ink-3">{{ whenText(item.lastActivity) }}</span>
           </div>
         </div>
@@ -81,9 +81,9 @@
                 <LineBullet :line="a.targetLine || app.info.mainBranch" :main-branch="app.info.mainBranch" size="sm" />
                 <span class="truncate">{{ a.branch || `${a.owner}/${a.name}` }}</span>
               </span>
-              <span class="text-sm text-ink-2">Archived by {{ a.archivedBy }} <span class="text-xs text-ink-3">{{ whenText(a.archivedAt) }}</span> · merges into {{ lineName(a.targetLine, app.info.mainBranch) }}</span>
+              <span class="text-sm text-ink-2">Archived by {{ a.archivedBy }} <span class="text-xs text-ink-3">{{ whenText(a.archivedAt) }}</span> · merges into {{ a.targetLine || app.info.mainBranch }}</span>
             </span>
-            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">“{{ plainMessage(a.lastMessage, app.info.mainBranch) }}”</span>
+            <span class="truncate text-sm text-ink-2 @max-[760px]:hidden">“{{ plainMessage(a.lastMessage) }}”</span>
             <button type="button" class="btn btn-small justify-self-end" :aria-busy="restoring === a.ref" :disabled="restoring === a.ref" @click="restore(a)">Restore</button>
           </div>
         </div>
@@ -118,7 +118,7 @@ import LineBullet from '../components/LineBullet.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { useStickyFit } from '../lib/stickyFit';
-import { app, lineName, plainMessage, spacePath, whenText } from '../store';
+import { app, plainMessage, spacePath, whenText } from '../store';
 
 const router = useRouter();
 const plan = ref(null);
@@ -177,11 +177,11 @@ const title = (item) => item.id;
 function why(item) {
   switch (item.reason) {
     case 'LANDED':
-      return `Merged into ${lineName(item.detail[0], app.info.mainBranch)} — everything in it lives there now`;
+      return `Merged into ${item.detail[0]} — everything in it lives there now`;
     case 'NOTHING_UNIQUE':
-      return `Nothing in it that isn’t already in ${lineName(item.detail[0], app.info.mainBranch)}`;
+      return `Nothing in it that isn’t already in ${item.detail[0]}`;
     case 'STALE_UNLANDED':
-      return `${item.detail[1]} ${item.detail[1] === '1' ? 'commit' : 'commits'} never merged into ${lineName(item.detail[0], app.info.mainBranch)}`;
+      return `${item.detail[1]} ${item.detail[1] === '1' ? 'commit' : 'commits'} never merged into ${item.detail[0]}`;
     case 'UNSAVED_EDITS':
       return `Has edits that were never committed — ${item.owner === app.info.user ? 'commit or discard them first' : `ask ${item.owner} to commit or discard them`}`;
     case 'FULLY_RELEASED':

@@ -38,6 +38,7 @@
 <script setup>
 import { computed } from 'vue';
 import { plainFailure } from '../lib/failures';
+import { shortSha } from '../lib/names';
 
 /* Every domain's tests at one commit — what a deploy of that commit runs first. */
 const props = defineProps({
@@ -52,5 +53,5 @@ const props = defineProps({
   plain: { type: Boolean, default: false }
 });
 
-const label = computed(() => props.rev || props.report?.commit?.slice(0, 7) || 'this commit');
+const label = computed(() => props.rev || shortSha(props.report?.commit) || 'this commit');
 </script>

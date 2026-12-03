@@ -146,6 +146,8 @@ class DiffApiIT {
     private static String post(String path, String json) throws Exception {
         try (CloseableHttpClient client = HttpClients.createDefault()) {
             HttpPost request = new HttpPost(BASE + path);
+            request.setHeader("X-Forwarded-User", "it");
+            request.setHeader("X-Requested-By", "camunda-eval");
             request.setEntity(new StringEntity(json, ContentType.APPLICATION_JSON));
             return client.execute(request, response -> EntityUtils.toString(response.getEntity()));
         }

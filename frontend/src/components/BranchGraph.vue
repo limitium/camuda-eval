@@ -75,7 +75,7 @@
           @keydown.enter.prevent="clickRow(c)" @keydown.space.prevent="clickRow(c)"
           @focus="hover(c, i, $event)" @blur="unhover"
         >
-          <span class="min-w-0 truncate max-md:min-w-[9rem]" :class="marked.includes(c.lane) ? 'line-through decoration-needs' : ''">{{ plainMessage(c.message, mainBranch) }}</span>
+          <span class="min-w-0 truncate max-md:min-w-[9rem]" :class="marked.includes(c.lane) ? 'line-through decoration-needs' : ''">{{ plainMessage(c.message) }}</span>
           <span v-for="v in c.versions" :key="v.ref || v.name" class="tag flex-none max-md:hidden">{{ v.ref || v.name }}</span>
           <template v-for="t in tipsOf(c)" :key="t">
             <LineBullet v-if="isRouteId(t)" :line="t" :main-branch="mainBranch" size="sm" :title="laneName({ id: t })" />
@@ -101,7 +101,7 @@
         <span v-for="v in hovered.versions" :key="v.ref || v.name" class="tag">{{ v.ref || v.name }}</span>
       </p>
       <p class="text-md whitespace-pre-wrap">{{ detail?.message || hovered.message }}</p>
-      <p class="text-xs text-ink-2">{{ hovered.author }}{{ detail?.savedOn ? ` on ${detail.savedOn}` : '' }} · {{ whenText(hovered.when) }} · <span class="mono">{{ hovered.sha.slice(0, 7) }}</span></p>
+      <p class="text-xs text-ink-2">{{ hovered.author }}{{ detail?.savedOn ? ` on ${detail.savedOn}` : '' }} · {{ whenText(hovered.when) }} · <span class="mono">{{ shortSha(hovered.sha) }}</span></p>
       <p v-if="!detail" class="loading border-t border-rule pt-1.5">Reading what it changed…</p>
       <ul v-else-if="detail.changes.length" class="m-0 grid list-none gap-0.5 border-t border-rule p-0 pt-1.5">
         <li v-for="d in detail.changes" :key="d.domain"><strong>{{ d.domain }}</strong> <span class="text-ink-2">{{ changeText(d) }}</span></li>
@@ -113,10 +113,11 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import LineBullet from './LineBullet.vue';
 import { api } from '../lib/api';
-import { routeColour } from '../lib/routes';
+import { shortSha } from '../lib/names';
+import { isLine, routeColour } from '../lib/routes';
 import { plainMessage, whenText } from '../store';
 
 /*
@@ -181,8 +182,11 @@ const column = computed(() => new Map(lanes.value.map((l, i) => [l.id, i])));
 // would draw a stray dot at the bottom (a line just opened shows as a spur at its station instead).
 const railed = computed(() => lanes.value.filter((l) => rows.value.some((c) => c.lane === l.id) || props.ghost.some((g) => g.lane === l.id && !g.open)));
 // Narrower columns when there are many lanes, so the messages keep their room.
-const narrow = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
-if (typeof window !== 'undefined') window.matchMedia('(max-width: 760px)').addEventListener?.('change', (e) => { narrow.value = e.matches; });
+const narrowQuery = typeof window !== 'undefined' ? window.matchMedia('(max-width: 760px)') : null;
+const narrow = ref(!!narrowQuery?.matches);
+const onNarrow = (e) => { narrow.value = e.matches; };
+onMounted(() => narrowQuery?.addEventListener?.('change', onNarrow));
+onBeforeUnmount(() => narrowQuery?.removeEventListener?.('change', onNarrow));
 const COL = computed(() => (narrow.value ? (lanes.value.length > 8 ? 9 : 14) : lanes.value.length > 8 ? 16 : lanes.value.length > 5 ? 20 : 26));
 
 const all = computed(() => props.history.commits.filter((c) => column.value.has(c.lane)));
@@ -204,7 +208,7 @@ const height = computed(() => top.value + rows.value.length * ROW + 8);
 
 // Routes: main and the release lines, each in its own colour. A work space is a branch service of
 // the line it merges into, so it runs in that line's colour, thinner.
-const isRouteId = (id) => id === props.mainBranch || /^release\//.test(id || '');
+const isRouteId = (id) => isLine(id, props.mainBranch);
 const isRoute = (l) => l.kind === 'MAIN' || l.kind === 'LINE' || isRouteId(l.id);
 function colour(l) {
   if (isRoute(l)) return routeColour(l.id, props.mainBranch);

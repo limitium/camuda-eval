@@ -6,7 +6,10 @@
 #   e2e/run.sh                 everything; screenshots and a report in e2e/out
 #   KEEP=1 e2e/run.sh          leaves the stack up afterwards (dev :7180, prod :7181)
 #   SKIP_UP=1 e2e/run.sh       runs against a stack already up (after KEEP=1)
-#   ASSISTANT_URL=http://host.docker.internal:11434/v1 e2e/run.sh   with the assistant panel
+#   ASSISTANT_URL= e2e/run.sh  without the assistant (its button and drawer are then not checked)
+#
+# The assistant is on, pointed at Ollama on this machine, so the layout check covers its button and
+# drawer. Nothing is asked of it, so no model has to be running.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,7 +21,7 @@ fi
 export RULES_IMAGE=${RULES_IMAGE:-camunda-eval:e2e}
 export DEV_PORT=${DEV_PORT:-7180} PROD_PORT=${PROD_PORT:-7181}
 export KAFKA_DEV_PORT=${KAFKA_DEV_PORT:-19192} KAFKA_PROD_PORT=${KAFKA_PROD_PORT:-29192}
-export ASSISTANT_URL=${ASSISTANT_URL:-}
+export ASSISTANT_URL=${ASSISTANT_URL-http://host.docker.internal:11434/v1}
 export DEV_URL=http://localhost:$DEV_PORT PROD_URL=http://localhost:$PROD_PORT
 export OUT=${OUT:-$PWD/out}
 compose() { docker compose -f ../docker-compose.yml -p "$E2E_PROJECT" "$@"; }

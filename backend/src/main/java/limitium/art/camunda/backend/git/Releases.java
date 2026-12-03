@@ -27,11 +27,14 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Release lines and the versions made on them.
  *
- * <p>A version is a tag, and it is made only through here: every domain's tests run at the commit
- * first, and one failure refuses it. The verdict is written into the tag, and the tag is created by
- * compare-and-swap here and on the remote together — a version name means one commit, forever, on
- * every instance. A tag made some other way (by hand with git) is shown as unverified; deploying it
- * still runs every test first, so nothing failing ever runs.
+ * <p>A version is a tag, and it is made here: every domain's tests run at the commit first, and one
+ * failure refuses it. The verdict is written into the tag, and the tag is created by compare-and-swap
+ * here and on the remote together — a version name means one commit, forever, on every instance.
+ *
+ * <p>The verdict is a record, not a proof: a tag made some other way (by hand with git) shows as
+ * unverified unless its message carries a passing verdict line, which anyone able to push a tag can
+ * write. Nothing depends on it: deploying any tag runs every test again first, so nothing failing
+ * ever runs.
  *
  * <p>Numbering: releasing the newest work opens the next line ({@code release/1.6}) and makes its
  * first version ({@code v1.6.0}); releasing a line makes its next patch ({@code v1.5.3}).
@@ -103,7 +106,7 @@ public class Releases {
 
     public List<Line> lines() throws IOException {
         List<Line> lines = new ArrayList<>();
-        try (Git git = Git.open(store.mainCheckout().toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
+        try (Git git = Git.wrap(store.repository()); RevWalk walk = new RevWalk(git.getRepository())) {
             Repository repository = git.getRepository();
             List<Version> all = versions(repository, walk);
             String mainBranch = store.properties().getMainBranch();
@@ -231,7 +234,7 @@ public class Releases {
             }
             String commit = line.tip;
             if (at != null && !at.isBlank()) {
-                try (Git git = Git.open(store.mainCheckout().toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
+                try (Git git = Git.wrap(store.repository()); RevWalk walk = new RevWalk(git.getRepository())) {
                     ObjectId id = git.getRepository().resolve(at + "^{commit}");
                     if (id == null) {
                         throw new Refused("NO_SUCH_COMMIT", "there is no commit " + at, null);
@@ -268,7 +271,7 @@ public class Releases {
             }
             ObjectId tip = ObjectId.fromString(commit);
             ObjectId tag;
-            try (Git git = Git.open(store.mainCheckout().toFile()); ObjectInserter inserter = git.getRepository().newObjectInserter()) {
+            try (Git git = Git.wrap(store.repository()); ObjectInserter inserter = git.getRepository().newObjectInserter()) {
                 Map<String, Object> verdict = new LinkedHashMap<>(report.summary());
                 verdict.put("at", Instant.now().toString());
                 verdict.put("by", by);
@@ -338,7 +341,7 @@ public class Releases {
         }
         ReentrantLock lifecycle = store.lifecycleLock();
         lifecycle.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
+        try (Git git = Git.wrap(store.repository()); RevWalk walk = new RevWalk(git.getRepository())) {
             Repository repository = git.getRepository();
             String mainBranch = store.properties().getMainBranch();
             ObjectId id = repository.resolve((at == null || at.isBlank() ? Constants.R_HEADS + mainBranch : at) + "^{commit}");
@@ -447,10 +450,8 @@ public class Releases {
     private static java.util.Set<ObjectId> firstParents(Repository repository, ObjectId tip) throws IOException {
         java.util.Set<ObjectId> chain = new java.util.HashSet<>();
         try (RevWalk walk = new RevWalk(repository)) {
-            RevCommit c = walk.parseCommit(tip);
-            while (c != null) {
+            for (RevCommit c : SharedRepository.firstParents(walk, walk.parseCommit(tip), Integer.MAX_VALUE)) {
                 chain.add(c.copy());
-                c = c.getParentCount() == 0 ? null : walk.parseCommit(c.getParent(0));
             }
         }
         return chain;
@@ -473,12 +474,10 @@ public class Releases {
     /** The first commit of a line's own first parents that is also in the given history. */
     private static ObjectId forkPoint(Repository repository, ObjectId onLine, java.util.Set<ObjectId> history) throws IOException {
         try (RevWalk walk = new RevWalk(repository)) {
-            RevCommit c = walk.parseCommit(onLine);
-            while (c != null) {
+            for (RevCommit c : SharedRepository.firstParents(walk, walk.parseCommit(onLine), Integer.MAX_VALUE)) {
                 if (history.contains(c)) {
                     return c.copy();
                 }
-                c = c.getParentCount() == 0 ? null : walk.parseCommit(c.getParent(0));
             }
         }
         return null;

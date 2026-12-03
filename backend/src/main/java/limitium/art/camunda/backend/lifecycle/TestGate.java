@@ -114,7 +114,9 @@ public class TestGate {
                 d.noTests = true;
             } else {
                 try {
-                    TestStatistics stats = tests.runYamlTests(new String(dmn, StandardCharsets.UTF_8), spec, null);
+                    // On the run executor, like every other test run, and only waited for so long:
+                    // the gate is asked for on a request thread.
+                    TestStatistics stats = tests.runYamlTestsWithinLimit(new String(dmn, StandardCharsets.UTF_8), spec);
                     d.total = stats.totalTests;
                     d.passed = stats.passedTests;
                     d.noTests = stats.totalTests == 0;

@@ -1,53 +1,49 @@
 package limitium.art.camunda.backend.git;
 
-import org.eclipse.jgit.api.FetchCommand;
-import org.eclipse.jgit.api.Git;
-import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
-import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
-import org.eclipse.jgit.transport.FetchResult;
-import org.eclipse.jgit.transport.RefSpec;
-import org.eclipse.jgit.transport.TrackingRefUpdate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * How instances meet: only through the remote repository. Each round fetches what other instances
  * sent, takes in what moved forward, sends what moved here, and reports what cannot be joined
- * without a person — never forcing anything either way.
+ * without a person — never forcing anything either way (every push goes through {@link RemoteGateway}).
  *
- * <p>Per branch, comparing this instance (here) with the remote (there):
+ * <p>Per branch, comparing this instance (here) with the remote (there) and with what the two last
+ * agreed on (the sync base, written only when a round completes):
  * <ul>
  *   <li>only there — new elsewhere: taken in;</li>
  *   <li>only here, and there before — removed elsewhere: removed here too, unless this instance
- *       holds work on it the remote never had, which is then sent back rather than lost;</li>
+ *       holds work on it the remote never had, which is then sent back rather than lost; the main
+ *       branch is never removed on the remote's word: it is kept, sent back and reported;</li>
  *   <li>only here, never there — new here: sent;</li>
  *   <li>there ahead — taken in (fast-forward), and a space's checkout follows when it holds nothing
  *       of its own;</li>
  *   <li>here ahead — sent;</li>
  *   <li>both moved — diverged: both versions kept, reported, nothing overwritten.</li>
  * </ul>
- * Versions (tags) are never moved: a tag that differs between the two is reported, not replaced.
+ * Space records (refs/space-meta) and archives (refs/archive) are reconciled the same way, so a
+ * removal of either sticks. Versions (tags) are never moved: a tag that differs between the two is
+ * reported, not replaced.
  */
 public class RemoteSync {
 
     private static final Logger log = LoggerFactory.getLogger(RemoteSync.class);
-    private static final String THERE = Constants.R_REMOTES + "origin/";
 
     /** What one round did. */
     public static class Report {
@@ -105,32 +101,18 @@ public class RemoteSync {
         }
         round.lock();
         try {
-            Map<String, ObjectId> thereBefore = refs(THERE);
-            fetch(report);
-            forgetAgain();
-            afterFetch.run();
-            Map<String, ObjectId> thereNow = refs(THERE);
-            List<String> toSend = new ArrayList<>();
-            List<WorkspaceId> toRefresh = new ArrayList<>();
-            List<WorkspaceId> toRemove = new ArrayList<>();
-            reconcile(thereBefore, thereNow, toSend, toRefresh, toRemove, report);
-            for (WorkspaceId id : toRefresh) {
-                try {
-                    if (!store.refreshCheckout(id)) {
-                        report.leftBehind.add(id.branch());
-                    }
-                } catch (Exception e) {
-                    report.leftBehind.add(id.branch());
-                }
+            // An instance whose first clone failed has no repository yet: it never makes one up, it
+            // tries the clone again, every round, until it works.
+            if (!store.connect()) {
+                report.ok = false;
+                report.error = "not connected: the shared repository could not be cloned yet; the next exchange tries again";
+            } else {
+                exchange(report);
             }
-            for (WorkspaceId id : toRemove) {
-                removeHere(id, report);
-            }
-            send(toSend, report);
         } catch (Exception e) {
             report.ok = false;
-            report.error = e.getMessage();
-            log.warn("sync with {} failed: {}", store.properties().getRemoteUrl(), e.getMessage());
+            report.error = RemoteUrls.withoutCredentials(e.getMessage());
+            log.warn("sync with {} failed: {}", RemoteUrls.withoutCredentials(store.properties().getRemoteUrl()), report.error);
         } finally {
             round.unlock();
         }
@@ -141,114 +123,99 @@ public class RemoteSync {
         return report;
     }
 
-    private void fetch(Report report) throws IOException, GitAPIException {
-        ReentrantLock remote = store.remoteLock();
-        remote.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            store.ensureOrigin();
-            // Branches mirror into refs/remotes/origin, pruned, so "removed elsewhere" can be seen.
-            git.fetch().setRemote("origin").setCredentialsProvider(store.remoteCredentials())
-                    .setTimeout(store.properties().getRemoteTimeoutSeconds())
-                    .setRefSpecs(new RefSpec("+refs/heads/*:" + THERE + "*"))
-                    .setRemoveDeletedRefs(true)
-                    .call();
-            // Versions, space records and archives come in as they are; never pruned (an unsent one
-            // here would vanish) and versions never forced (a version means one thing forever).
-            FetchCommand rest = git.fetch().setRemote("origin").setCredentialsProvider(store.remoteCredentials())
-                    .setTimeout(store.properties().getRemoteTimeoutSeconds())
-                    .setTagOpt(org.eclipse.jgit.transport.TagOpt.NO_TAGS)
-                    .setRefSpecs(new RefSpec("refs/tags/*:refs/tags/*"),
-                            new RefSpec("+" + GitRuleStore.SPACE_META + "*:" + GitRuleStore.SPACE_META + "*"),
-                            new RefSpec("refs/archive/*:refs/archive/*"),
-                            new RefSpec("+" + Instances.PREFIX + "*:" + Instances.PREFIX + "*"))
-                    .setRemoveDeletedRefs(false);
-            FetchResult result = rest.call();
-            for (TrackingRefUpdate update : result.getTrackingRefUpdates()) {
-                if (update.getResult() == RefUpdate.Result.REJECTED || update.getResult() == RefUpdate.Result.LOCK_FAILURE) {
-                    report.refused.put(update.getLocalName(), "differs between this instance and the remote; left as it is here");
-                }
-            }
-        } finally {
-            remote.unlock();
+    private void exchange(Report report) throws Exception {
+        RemoteGateway gateway = store.gateway();
+        // What the remote held when this instance last completed a round with it: a fetch prunes the
+        // remote-tracking refs at once, so they alone cannot say what was there before a failed round.
+        Map<String, ObjectId> base = gateway.syncBase();
+        if (base == null) {
+            base = gateway.lastSeenThere(); // the first round: what was last fetched
         }
+        report.refused.putAll(gateway.fetch());
+        afterFetch.run();
+        Map<String, ObjectId> there = gateway.lastSeenThere();
+        Map<String, ObjectId> toSend = new LinkedHashMap<>();
+        List<WorkspaceId> toRefresh = new ArrayList<>();
+        List<WorkspaceId> toRemove = new ArrayList<>();
+        reconcileBranches(base, there, toSend, toRefresh, toRemove, report);
+        for (WorkspaceId id : toRefresh) {
+            try {
+                if (!store.refreshCheckout(id)) {
+                    report.leftBehind.add(id.branch());
+                }
+            } catch (Exception e) {
+                report.leftBehind.add(id.branch());
+            }
+        }
+        for (WorkspaceId id : toRemove) {
+            removeHere(id, base.get(Constants.R_HEADS + id.branch()), report);
+        }
+        reconcileRecords(GitRuleStore.SPACE_META, base, there, toSend, report);
+        reconcileRecords(BranchCleanup.ARCHIVE_PREFIX, base, there, toSend, report);
+        send(toSend, report);
+        gateway.saveSyncBase(gateway.lastSeenThere());
     }
 
-    /**
-     * A ref removed here but still on the remote comes back with every fetch until the removal
-     * reaches the remote; remove it again so it is neither shown nor sent back.
-     */
-    private void forgetAgain() throws IOException {
-        List<String> pending = store.pendingRemovals().all();
-        if (pending.isEmpty()) {
-            return;
-        }
-        ReentrantLock refLock = store.lock();
+    private void reconcileBranches(Map<String, ObjectId> base, Map<String, ObjectId> there,
+                                   Map<String, ObjectId> toSend, List<WorkspaceId> toRefresh, List<WorkspaceId> toRemove,
+                                   Report report) throws IOException {
+        SharedRepository shared = store.shared();
+        String mainBranch = store.properties().getMainBranch();
+        ReentrantLock refLock = shared.refLock;
         refLock.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            for (String ref : pending) {
+        try {
+            Repository repository = shared.repository();
+            Map<String, ObjectId> here = refs(repository, Constants.R_HEADS);
+            Set<String> pending = store.gateway().pendingRemovals().keySet();
+            TreeSet<String> refs = new TreeSet<>(here.keySet());
+            for (String ref : there.keySet()) {
                 if (ref.startsWith(Constants.R_HEADS)) {
-                    continue; // branches are fetched into refs/remotes, never over refs/heads
-                }
-                ObjectId current = git.getRepository().resolve(ref);
-                if (current != null) {
-                    moveRef(git.getRepository(), ref, current, null);
+                    refs.add(ref);
                 }
             }
-        } finally {
-            refLock.unlock();
-        }
-    }
-
-    private void reconcile(Map<String, ObjectId> thereBefore, Map<String, ObjectId> thereNow,
-                           List<String> toSend, List<WorkspaceId> toRefresh, List<WorkspaceId> toRemove,
-                           Report report) throws IOException {
-        ReentrantLock refLock = store.lock();
-        refLock.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            Repository repository = git.getRepository();
-            Map<String, ObjectId> here = refs(Constants.R_HEADS);
-            List<String> pending = store.pendingRemovals().all();
-            TreeSet<String> names = new TreeSet<>(here.keySet());
-            names.addAll(thereNow.keySet());
-            for (String name : names) {
-                String ref = Constants.R_HEADS + name;
+            for (String ref : refs) {
                 if (pending.contains(ref)) {
                     continue; // removed here, still to be removed there: sent below
                 }
-                ObjectId mine = here.get(name);
-                ObjectId theirs = thereNow.get(name);
-                ObjectId seen = thereBefore.get(name);
+                String name = ref.substring(Constants.R_HEADS.length());
+                ObjectId mine = here.get(ref);
+                ObjectId theirs = there.get(ref);
+                ObjectId seen = base.get(ref);
                 WorkspaceId space = WorkspaceId.parse(name);
                 if (theirs == null) {
-                    if (seen != null && seen.equals(mine) && !holdsWork(space)) {
+                    if (name.equals(mainBranch)) {
+                        // Never on the remote's word: without main there is nothing to land in.
+                        report.refused.put(name, "the remote has no " + name + "; this instance keeps its own and sends it back");
+                        toSend.put(ref, null);
+                    } else if (seen != null && seen.equals(mine) && !holdsWork(space)) {
                         if (space != null) {
                             toRemove.add(space);
-                        } else if (moveRef(repository, ref, mine, null)) {
+                        } else if (shared.cas(ref, mine, null)) {
                             report.removed.add(name);
                         }
                     } else {
-                        toSend.add(ref); // new here, or work here the removal would lose
+                        toSend.put(ref, null); // new here, or work here the removal would lose
                     }
                 } else if (mine == null) {
-                    if (moveRef(repository, ref, null, theirs)) {
+                    if (shared.cas(ref, null, theirs)) {
                         report.takenIn.add(name);
                     }
                 } else if (!mine.equals(theirs)) {
-                    if (GitRuleStore.isAncestor(repository, mine, theirs)) {
-                        if (moveRef(repository, ref, mine, theirs)) {
+                    if (SharedRepository.isAncestor(repository, mine, theirs)) {
+                        if (shared.cas(ref, mine, theirs)) {
                             report.takenIn.add(name);
-                            if (space != null && Files.exists(store.checkoutOf(space).resolve(Constants.DOT_GIT))) {
+                            if (space != null && store.hasCheckout(space)) {
                                 toRefresh.add(space);
                             }
                         }
-                    } else if (GitRuleStore.isAncestor(repository, theirs, mine)) {
-                        toSend.add(ref);
+                    } else if (SharedRepository.isAncestor(repository, theirs, mine)) {
+                        toSend.put(ref, theirs);
                     } else if (space != null) {
                         // A space has one branch, on the remote: the single place it is written. A local
                         // version the remote never took (made before saves were all-or-nothing) is not
                         // lost: it stays in this checkout, which then reads as behind — refreshing merges
                         // it over the saved version as unsaved changes.
-                        if (moveRef(repository, ref, mine, theirs)) {
+                        if (shared.cas(ref, mine, theirs)) {
                             report.takenIn.add(name);
                             store.clearNotSent(ref);
                         }
@@ -266,130 +233,157 @@ public class RemoteSync {
         }
     }
 
-    /** A space checkout here holding something the remote never had: unsaved edits. */
+    /**
+     * Space records and archives, three ways like branches: a record removed elsewhere is removed here
+     * (unless its space is kept here, when it goes back with it), one new here is sent, one changed on
+     * one side only takes that side. Nothing is ever pushed back just because this instance still has it.
+     */
+    private void reconcileRecords(String prefix, Map<String, ObjectId> base, Map<String, ObjectId> there,
+                                  Map<String, ObjectId> toSend, Report report) throws IOException {
+        SharedRepository shared = store.shared();
+        boolean records = prefix.equals(GitRuleStore.SPACE_META);
+        ReentrantLock refLock = shared.refLock;
+        refLock.lock();
+        try {
+            Repository repository = shared.repository();
+            Map<String, ObjectId> here = refs(repository, prefix);
+            Set<String> pending = store.gateway().pendingRemovals().keySet();
+            TreeSet<String> refs = new TreeSet<>(here.keySet());
+            for (String ref : there.keySet()) {
+                if (ref.startsWith(prefix)) {
+                    refs.add(ref);
+                }
+            }
+            for (String ref : refs) {
+                ObjectId mine = here.get(ref);
+                ObjectId theirs = there.get(ref);
+                if (pending.contains(ref) || java.util.Objects.equals(mine, theirs)) {
+                    continue;
+                }
+                ObjectId seen = base.get(ref);
+                // A space's record belongs with its branch: kept here while the branch is.
+                boolean spaceKept = records && shared.ref(Constants.R_HEADS + ref.substring(prefix.length())) != null;
+                if (theirs == null) {
+                    if (seen != null && seen.equals(mine) && !spaceKept) {
+                        shared.cas(ref, mine, null); // removed elsewhere
+                    } else {
+                        toSend.put(ref, null); // new here, or its space is kept here
+                    }
+                } else if (mine == null) {
+                    shared.cas(ref, null, theirs);
+                } else if (mine.equals(seen)) {
+                    shared.cas(ref, mine, theirs); // changed there only
+                } else if (theirs.equals(seen)) {
+                    toSend.put(ref, theirs); // changed here only: replaces exactly what is there
+                } else if (records) {
+                    // Both differ and nothing says which is newer: the instance holding the space's
+                    // checkout knows its baseline; without one, the remote's word stands.
+                    WorkspaceId owner = WorkspaceId.parse(ref.substring(prefix.length()));
+                    if (owner != null && store.hasCheckout(owner)) {
+                        toSend.put(ref, theirs);
+                    } else {
+                        shared.cas(ref, mine, theirs);
+                    }
+                } else {
+                    report.refused.put(ref, "differs between this instance and the remote; left as it is here");
+                }
+            }
+        } finally {
+            refLock.unlock();
+        }
+    }
+
+    /** A space checkout here holding something the remote never had: unsaved edits, or a version not on its branch. */
     private boolean holdsWork(WorkspaceId space) {
-        if (space == null || !Files.exists(store.checkoutOf(space).resolve(Constants.DOT_GIT))) {
+        if (space == null || !store.hasCheckout(space)) {
             return false;
         }
         try {
-            return store.isDirty(space);
+            return store.holdsUnsharedWork(space);
         } catch (Exception e) {
             return true; // unsure: keep it
         }
     }
 
-    private void removeHere(WorkspaceId id, Report report) {
+    private void removeHere(WorkspaceId id, ObjectId seen, Report report) {
+        // Removed on another instance (a tidy-up there); removing it here must not count as a removal
+        // still to send, and must not pass through the remote removal again.
+        ReentrantLock refLock = store.lock();
+        refLock.lock();
+        Lock space = store.spaceLock(id).writeLock();
+        space.lock();
         try {
-            // Removed on another instance (a tidy-up there); removing it here must not count as a
-            // removal still to send, and must not pass through the remote removal again.
-            store.lock().lock();
-            java.util.concurrent.locks.Lock space = store.spaceLock(id).writeLock();
-            space.lock();
-            try {
-                if (holdsWork(id)) {
-                    return;
-                }
-                java.nio.file.Path checkout = store.checkoutOf(id);
-                if (Files.exists(checkout)) {
-                    try (var walk = Files.walk(checkout)) {
-                        for (java.nio.file.Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
-                            Files.deleteIfExists(p);
-                        }
-                    }
-                }
-                try (Git git = Git.open(store.mainCheckout().toFile())) {
-                    ObjectId current = git.getRepository().resolve(Constants.R_HEADS + id.branch());
-                    moveRef(git.getRepository(), Constants.R_HEADS + id.branch(), current, null);
-                }
-                report.removed.add(id.branch());
-            } finally {
-                space.unlock();
-                store.lock().unlock();
+            if (holdsWork(id)) {
+                report.leftBehind.add(id.branch());
+                return; // sent back at the next round: the removal would lose it
             }
+            store.removeSpaceHere(id, seen);
+            report.removed.add(id.branch());
         } catch (Exception e) {
             report.refused.put(id.branch(), "could not remove it here: " + e.getMessage());
+        } finally {
+            space.unlock();
+            refLock.unlock();
         }
     }
 
-    private void send(List<String> toSend, Report report) throws IOException, GitAPIException {
-        ReentrantLock remote = store.remoteLock();
-        remote.lock();
-        try {
-            List<RefSpec> specs = new ArrayList<>();
-            List<String> removals = readOnly ? new ArrayList<>() : store.pendingRemovals().all();
-            if (readOnly) {
-                toSend.clear();
+    private void send(Map<String, ObjectId> toSend, Report report) throws IOException {
+        RemoteGateway gateway = store.gateway();
+        Map<String, ObjectId> updates = new LinkedHashMap<>();
+        if (!readOnly) {
+            updates.putAll(toSend);
+            // Versions made here: each sent only where the remote has none of that name, so one that
+            // differs there is refused and reported, never replaced either way.
+            for (String tag : refs(store.repository(), Constants.R_TAGS).keySet()) {
+                updates.putIfAbsent(tag, null);
             }
-            for (String ref : toSend) {
-                specs.add(new RefSpec(ref + ":" + ref));
+        }
+        if (!updates.isEmpty()) {
+            RemoteGateway.Outcome outcome = gateway.send(updates);
+            if (outcome.unreachable != null) {
+                throw new IOException(outcome.unreachable);
             }
-            for (String ref : removals) {
-                specs.add(new RefSpec(":" + ref));
-            }
-            // Versions, space records and archives made here; never forced, so one that differs is refused.
-            for (String prefix : new String[]{Constants.R_TAGS, GitRuleStore.SPACE_META, "refs/archive/"}) {
-                if (!readOnly && !refs(prefix).isEmpty()) { // a pattern matching nothing makes the whole push fail
-                    specs.add(new RefSpec(prefix + "*:" + prefix + "*"));
-                }
-            }
-            // This instance's declaration of its servers: only it writes that ref, so it is sent as it is.
-            String mine = Instances.PREFIX + store.instance();
-            if (!store.instance().isEmpty() && refs(Instances.PREFIX).containsKey(store.instance())) {
-                specs.add(new RefSpec("+" + mine + ":" + mine));
-            }
-            Map<String, String> refused = store.push(specs);
-            for (String ref : toSend) {
-                if (refused.containsKey(ref)) {
-                    report.refused.put(ref, refused.get(ref));
-                    store.markNotSent(ref, refused.get(ref));
-                } else {
+            for (String ref : updates.keySet()) {
+                boolean branch = ref.startsWith(Constants.R_HEADS);
+                if (outcome.refused.containsKey(ref)) {
+                    String why = outcome.changedThere.contains(ref)
+                            ? (branch ? "another instance committed to it too; both are kept, and they need joining"
+                            : "differs between this instance and the remote; left as it is here")
+                            : outcome.refused.get(ref);
+                    report.refused.put(ref, why);
+                    if (branch) {
+                        store.markNotSent(ref, why);
+                    }
+                } else if (branch && toSend.containsKey(ref)) {
                     report.sent.add(ref.substring(Constants.R_HEADS.length()));
-                    store.clearNotSent(ref);
                 }
             }
-            List<String> gone = new ArrayList<>();
-            for (String ref : removals) {
-                if (refused.containsKey(ref)) {
-                    report.refused.put(ref, refused.get(ref));
-                } else {
-                    gone.add(ref);
-                }
-            }
-            store.pendingRemovals().remove(gone.toArray(new String[0]));
-            for (Map.Entry<String, String> e : refused.entrySet()) {
-                if (!toSend.contains(e.getKey()) && !removals.contains(e.getKey())) {
+        }
+        // This instance's declaration of its servers: only it writes that ref, so it is sent as it is.
+        String mine = Instances.PREFIX + store.instance();
+        ObjectId declared = store.instance().isEmpty() ? null : store.shared().ref(mine);
+        if (declared != null) {
+            RemoteGateway.Outcome outcome = gateway.push(List.of(RemoteGateway.Update.own(mine, declared)), false);
+            report.refused.putAll(outcome.refused);
+        }
+        // Removals last: an archive sent above is there before the branch it keeps is removed.
+        if (!readOnly) {
+            Map<String, String> kept = new TreeMap<>();
+            RemoteGateway.Outcome removed = gateway.sendRemovals(null, kept);
+            report.refused.putAll(kept);
+            for (Map.Entry<String, String> e : removed.refused.entrySet()) {
+                if (!removed.changedThere.contains(e.getKey())) {
                     report.refused.put(e.getKey(), e.getValue());
                 }
             }
-        } finally {
-            remote.unlock();
         }
     }
 
-    /** Compare-and-swap on one ref; null for "absent". */
-    private static boolean moveRef(Repository repository, String ref, ObjectId expected, ObjectId to) throws IOException {
-        RefUpdate update = repository.updateRef(ref);
-        update.setExpectedOldObjectId(expected == null ? ObjectId.zeroId() : expected);
-        update.setForceUpdate(true);
-        RefUpdate.Result result;
-        if (to == null) {
-            result = update.delete();
-        } else {
-            update.setNewObjectId(to);
-            result = update.update();
-        }
-        return Arrays.asList(RefUpdate.Result.NEW, RefUpdate.Result.FAST_FORWARD, RefUpdate.Result.FORCED,
-                RefUpdate.Result.NO_CHANGE).contains(result);
-    }
-
-    private Map<String, ObjectId> refs(String prefix) throws IOException {
+    private static Map<String, ObjectId> refs(Repository repository, String prefix) throws IOException {
         Map<String, ObjectId> refs = new LinkedHashMap<>();
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            for (Ref ref : git.getRepository().getRefDatabase().getRefsByPrefix(prefix)) {
-                String name = ref.getName().substring(prefix.length());
-                if (!name.equals("HEAD")) {
-                    refs.put(name, ref.getObjectId());
-                }
+        for (Ref ref : repository.getRefDatabase().getRefsByPrefix(prefix)) {
+            if (!ref.getName().equals(prefix + Constants.HEAD) && ref.getObjectId() != null && !ref.isSymbolic()) {
+                refs.put(ref.getName(), ref.getObjectId());
             }
         }
         return refs;

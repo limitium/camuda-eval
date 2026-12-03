@@ -1,0 +1,61 @@
+# dev: where rules are authored, tested, released and tried (a work space's commit may be deployed).
+# Merged over camunda-eval/values.yaml:  helm/deploy.sh dev
+#
+# For now dev runs alone: the rules repository lives on its volume (no git server) and it deploys
+# nowhere (no Kafka). Both are added later by uncommenting the blocks below; the remote then
+# receives everything made here.
+
+tier: dev
+role: author
+allowDraft: true
+
+image:
+  registry: registry.example.internal/rules      # set: where the dev cluster pulls images from
+  tag: "1.0-SNAPSHOT"                            # set: the build to run on dev
+
+# kafka:
+#   bootstrap: kafka-dev.example.internal:9093   # dev's brokers
+#   apps:                                        # the applications and the rule files they read
+#     - name: emea-street
+#       files: [fee]
+#     - name: amer-street
+#       files: [fee]
+
+# git:
+#   remoteUrl: https://git.example.internal/rules/rules.git   # the remote every tier shares
+
+# With a git remote or Kafka SASL: GIT_USER, GIT_TOKEN and KAFKA_PROPERTIES.
+# secret:
+#   existingSecret: camunda-eval-env
+
+# assistant:
+#   url: http://qwen.ai.svc.cluster.local:8000/v1           # optional: the assistant panel
+
+basePath: /camunda-eval
+
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: gateway-svc
+      namespace: tr-gateway
+      sectionName: https
+  # Empty: the route takes the listener's host names, as grafascope's routes do.
+  hostnames: []
+
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tr-gateway
+
+# The volume is the only copy of the rules until a git remote is set: it is kept on uninstall.
+persistence:
+  size: 5Gi
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 768Mi
+  limits:
+    memory: 1Gi

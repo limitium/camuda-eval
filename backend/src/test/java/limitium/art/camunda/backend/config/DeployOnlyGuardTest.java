@@ -7,6 +7,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Production changes nothing: it reads, tests, tries, and deploys released versions. */
@@ -14,9 +15,10 @@ class DeployOnlyGuardTest {
 
     private boolean allows(String role, String method, String path) throws Exception {
         MockHttpServletResponse response = new MockHttpServletResponse();
-        boolean ok = new DeployOnlyGuard(role).preHandle(new MockHttpServletRequest(method, path), response, null);
+        boolean ok = new DeployOnlyGuard(Role.parse(role)).preHandle(new MockHttpServletRequest(method, path), response, null);
         if (!ok) {
             assertEquals(403, response.getStatus());
+            assertTrue(response.getContentAsString().contains("\"code\":\"DEPLOY_ONLY\""), response.getContentAsString());
         }
         return ok;
     }
@@ -47,6 +49,19 @@ class DeployOnlyGuardTest {
         assertFalse(allows(prod, "POST", "/api/lifecycle/lines/open"));
         assertFalse(allows(prod, "POST", "/api/lifecycle/carry"));
         assertFalse(allows(prod, "POST", "/api/cleanup/apply"));
+        assertFalse(allows(prod, "POST", "/api/dmn/validate"), "gone, and no longer let through");
+    }
+
+    @Test
+    @DisplayName("the role is read once, in any case; a typo stops the instance instead of making production an authoring one")
+    void roleIsStrict() throws Exception {
+        assertEquals(Role.DEPLOYER, Role.parse(" Deployer "));
+        assertEquals(Role.AUTHOR, Role.parse("AUTHOR"));
+        assertEquals("deployer", Role.DEPLOYER.value());
+        assertThrows(IllegalArgumentException.class, () -> Role.parse("deploy"));
+        assertThrows(IllegalArgumentException.class, () -> Role.parse(""));
+        assertThrows(IllegalArgumentException.class, () -> Role.parse(null));
+        assertFalse(allows("Deployer", "PUT", "/api/dmn/pricing.dmn"), "any case of deployer is production");
     }
 
     @Test

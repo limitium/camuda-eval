@@ -5,8 +5,6 @@ import limitium.art.camunda.evaluator.diff.DmnDiffer;
 import limitium.art.camunda.evaluator.diff.DmnMerger;
 import limitium.art.camunda.evaluator.diff.MergeResult;
 import limitium.art.camunda.evaluator.diff.Resolution;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -42,36 +40,29 @@ public class DiffController {
     }
 
     @PostMapping
-    public ResponseEntity<?> diff(@RequestBody DiffRequest request) {
+    public DmnDiff diff(@RequestBody DiffRequest request) {
         if (request == null || request.leftXml == null || request.rightXml == null) {
-            return badRequest("leftXml and rightXml are required");
+            throw ApiException.badRequest("leftXml and rightXml are required");
         }
         try {
-            DmnDiff diff = DmnDiffer.diff(request.leftXml, request.rightXml,
+            return DmnDiffer.diff(request.leftXml, request.rightXml,
                     request.leftLabel != null ? request.leftLabel : "left",
                     request.rightLabel != null ? request.rightLabel : "right");
-            return ResponseEntity.ok(diff);
         } catch (RuntimeException e) {
-            return badRequest("could not diff: " + e.getMessage());
+            throw ApiException.badRequest("could not diff: " + e.getMessage());
         }
     }
 
     @PostMapping("/merge-preview")
-    public ResponseEntity<?> mergePreview(@RequestBody MergeRequest request) {
+    public MergeResult mergePreview(@RequestBody MergeRequest request) {
         if (request == null || request.baseXml == null || request.oursXml == null || request.theirsXml == null) {
-            return badRequest("baseXml, oursXml and theirsXml are required");
+            throw ApiException.badRequest("baseXml, oursXml and theirsXml are required");
         }
-        Map<String, Resolution> resolutions;
+        Map<String, Resolution> resolutions = parseResolutions(request.resolutions);
         try {
-            resolutions = parseResolutions(request.resolutions);
-        } catch (IllegalArgumentException e) {
-            return badRequest(e.getMessage());
-        }
-        try {
-            MergeResult result = DmnMerger.merge(request.baseXml, request.oursXml, request.theirsXml, resolutions);
-            return ResponseEntity.ok(result);
+            return DmnMerger.merge(request.baseXml, request.oursXml, request.theirsXml, resolutions);
         } catch (RuntimeException e) {
-            return badRequest("could not merge: " + e.getMessage());
+            throw ApiException.badRequest("could not merge: " + e.getMessage());
         }
     }
 
@@ -88,15 +79,10 @@ public class DiffController {
             try {
                 resolutions.put(entry.getKey(), Resolution.valueOf(value.trim().toUpperCase()));
             } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException(
+                throw ApiException.badRequest(
                         "resolution for '" + entry.getKey() + "' must be 'ours' or 'theirs', got '" + value + "'");
             }
         }
         return resolutions;
-    }
-
-    private static ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(Collections.singletonMap("error", message));
     }
 }

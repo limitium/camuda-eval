@@ -48,7 +48,7 @@ async function refresh() {
     const r = await api.refresh(props.spaceId, { apply: true });
     if (r.status === 'REFRESHED' || r.status === 'UP_TO_DATE') app.say('This work space is at its newest commit.', 'clean');
     else app.say(r.message || 'Look again.', 'needs');
-    await space.open(props.spaceId);
+    await space.open(props.spaceId).catch(() => {}); // pulled either way; a failed read is said above the steps
   } catch (error) {
     app.say(`Not pulled: ${error.message}`, 'needs');
   } finally {

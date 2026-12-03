@@ -19,7 +19,7 @@
       >
         <template v-if="published.complete">
           <p class="flex items-center gap-2 text-lg font-bold"><Check :size="20" :stroke-width="1.75" class="text-clean-ink" aria-hidden="true" /> {{ published.application }} runs this work space’s changes now</p>
-          <p>Published {{ published.files.join(', ') }} at <router-link :to="`/commit/${published.commit}`" class="mono">{{ published.commit.slice(0, 7) }}</router-link> to {{ published.application }}’s topic, after all {{ published.tests.total }} test {{ published.tests.total === 1 ? 'case' : 'cases' }} passed. Everyone using {{ published.application }} uses it until a release is put back.</p>
+          <p>Published {{ published.files.join(', ') }} at <router-link :to="`/commit/${published.commit}`" class="mono">{{ shortSha(published.commit) }}</router-link> to {{ published.application }}’s topic, after all {{ published.tests.total }} test {{ published.tests.total === 1 ? 'case' : 'cases' }} passed. Everyone using {{ published.application }} uses it until a release is put back.</p>
           <div class="mt-1 flex flex-wrap gap-2">
             <router-link :to="`/applications/${published.application}`" class="btn">See {{ published.application }}</router-link>
             <button type="button" class="btn btn-quiet" @click="again">Publish to another application</button>
@@ -55,7 +55,7 @@
         <!-- 2. The tests, already running -->
         <div class="mt-7 grid max-w-[860px] gap-2.5">
           <p class="label !mb-0 flex items-center text-ink"><span class="mr-1.5 inline-grid size-5 place-items-center rounded-full border border-rule-strong text-xs font-bold text-ink-2">2</span> Every test at this commit</p>
-          <TestReport :report="report" :busy="testing" :rev="space.info?.head?.slice(0, 7) || ''" />
+          <TestReport :report="report" :busy="testing" :rev="shortSha(space.info?.head)" />
         </div>
 
         <!-- 3. Agree, knowing what it replaces -->
@@ -64,7 +64,7 @@
           <p v-if="runsThis" class="notice">{{ picked.name }} already runs this commit (published {{ whenText(picked.version.publishedAt) }}). Publishing again repeats it.</p>
           <div class="notice notice-live grid gap-1.5">
             <p><strong class="font-bold">This replaces what {{ picked.name }} runs, for everyone using it</strong> — the application reads each file under a fixed name, so there is no private copy. Putting the last release back is one step on {{ picked.name }}’s page.</p>
-            <p v-if="picked.version && picked.version.workspace && picked.version.workspace !== spaceId">It runs {{ branchName(picked.version.workspace, app.info.mainBranch) }} now ({{ whenText(picked.version.publishedAt) }}); publishing replaces it — tell them.</p>
+            <p v-if="picked.version && picked.version.workspace && picked.version.workspace !== spaceId">It runs {{ picked.version.workspace }} now ({{ whenText(picked.version.publishedAt) }}); publishing replaces it — tell them.</p>
           </div>
           <label class="mt-3 inline-flex cursor-pointer items-center gap-2 font-semibold">
             <input v-model="confirmed" type="checkbox" class="m-0 size-4 accent-ink" />
@@ -84,8 +84,9 @@ import TestReport from '../components/TestReport.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { useAssistant } from '../lib/assistant';
+import { shortSha } from '../lib/names';
 import { space } from '../lib/space';
-import { app, branchName, spaceIdFromRoute, spacePath, whenText } from '../store';
+import { app, spaceIdFromRoute, spacePath, whenText } from '../store';
 
 const route = useRoute();
 const router = useRouter();
@@ -110,12 +111,17 @@ const describe = (v) => {
   if (!v) return 'nothing deployed';
   if (v.release) return `${v.release}`;
   if (v.workspace === spaceId) return `this work space’s draft, ${whenText(v.publishedAt)}`;
-  return `${branchName(v.workspace, app.info.mainBranch)} (draft)`;
+  return `${v.workspace} (draft)`;
 };
 
 onMounted(async () => {
   try {
     await space.open(spaceId);
+  } catch (e) {
+    loadError.value = `Nothing can be published: the work space could not be read (${e.message}).`;
+    return;
+  }
+  try {
     rows.value = await api.draftPreview(spaceId);
     domain.value = rows.value.find((d) => d.changed.length)?.name || '';
   } catch (e) {

@@ -2,7 +2,7 @@ package limitium.art.camunda.backend.config;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
 
@@ -25,14 +25,13 @@ public class DeployOnlyGuard implements HandlerInterceptor {
             Pattern.compile("/api/runs"),
             Pattern.compile("/api/evaluate"),
             Pattern.compile("/api/diff(/merge-preview)?"),
-            Pattern.compile("/api/dmn/validate"),
             Pattern.compile("/api/sync"),
             Pattern.compile("/api/assistant"));
 
     private final boolean deployOnly;
 
-    public DeployOnlyGuard(@Value("${dmn.role:author}") String role) {
-        this.deployOnly = "deployer".equals(role);
+    public DeployOnlyGuard(Role role) {
+        this.deployOnly = role.deploysOnly();
     }
 
     @Override
@@ -50,9 +49,7 @@ public class DeployOnlyGuard implements HandlerInterceptor {
                 return true;
             }
         }
-        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-        response.setContentType("application/json");
-        response.getWriter().write("{\"code\":\"DEPLOY_ONLY\",\"error\":\"this instance deploys release tags only; nothing is changed here\"}");
+        ErrorBody.write(response, HttpStatus.FORBIDDEN, "DEPLOY_ONLY", "this instance deploys release tags only; nothing is changed here");
         return false;
     }
 }

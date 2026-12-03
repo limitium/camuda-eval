@@ -1,20 +1,13 @@
 plugins {
-    id 'java'
+    id 'java-library'
 }
-
-sourceCompatibility = JavaVersion.VERSION_1_8
-targetCompatibility = JavaVersion.VERSION_1_8
 
 dependencies {
-    implementation project(':evaluator')
-    implementation platform('org.junit:junit-bom:5.10.0')
-    implementation 'org.junit.jupiter:junit-jupiter'
-
+    api project(':evaluator')
+    // DynamicTest is part of this library's API: the factory returns JUnit's dynamic tests.
+    api platform('org.junit:junit-bom:5.10.0')
+    api 'org.junit.jupiter:junit-jupiter-api'
     implementation 'org.yaml:snakeyaml:2.2'
-    implementation 'org.camunda.bpm.dmn:camunda-engine-dmn:7.17.0'
-    implementation 'org.camunda.bpm.model:camunda-dmn-model:7.17.0'
-}
 
-test {
-    useJUnitPlatform()
+    testImplementation 'org.junit.jupiter:junit-jupiter'
 }

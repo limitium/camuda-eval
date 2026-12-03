@@ -20,14 +20,15 @@ public class TestCase {
         this.expected = Collections.unmodifiableList(expected);
     }
 
-    /** The inputs as the evaluator wants them. Empty cells are omitted rather than passed as null. */
+    /**
+     * The inputs by column. An empty cell is passed as null rather than left out: the engine evaluates
+     * a variable that is null, but refuses any expression reading one that is missing, so leaving it
+     * out would make {@code ~} unable to test "no value".
+     */
     public Map<String, Object> inputsAsMap(List<String> inputColumns) {
         Map<String, Object> map = new LinkedHashMap<String, Object>();
-        for (int i = 0; i < inputColumns.size() && i < inputs.size(); i++) {
-            Object value = inputs.get(i);
-            if (value != null) {
-                map.put(inputColumns.get(i), value);
-            }
+        for (int i = 0; i < inputColumns.size(); i++) {
+            map.put(inputColumns.get(i), i < inputs.size() ? inputs.get(i) : null);
         }
         return map;
     }

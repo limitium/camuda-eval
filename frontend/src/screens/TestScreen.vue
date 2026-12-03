@@ -24,7 +24,7 @@
         </ul>
       </div>
       <p v-if="!targets.length && space.loading" class="loading px-1 py-5">Reading what changed…</p>
-      <p v-if="!targets.length && !space.loading && !savedReport" class="meta px-1 py-5">{{ ws ? 'Nothing has changed in this work space since its last commit, so there is nothing new to test.' : 'There are no tables yet.' }}</p>
+      <p v-if="!targets.length && !space.loading && !space.error && !savedReport" class="meta px-1 py-5">{{ ws ? 'Nothing has changed in this work space since its last commit, so there is nothing new to test.' : 'There are no tables yet.' }}</p>
     </div>
 
     <!-- Nothing uncommitted: the last commit is what is merged, so its own tests are the ones that count. -->
@@ -47,6 +47,7 @@ import TestReport from '../components/TestReport.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { useAssistant } from '../lib/assistant';
+import { verdictOf } from '../lib/failures';
 import { activity } from '../lib/progress';
 import { space } from '../lib/space';
 import { app, spaceIdFromRoute, spacePath } from '../store';
@@ -77,7 +78,11 @@ const firstLine = (s) => String(s || '').split('\n')[0];
 // The last commit's own run, when nothing is uncommitted (the server keeps it per commit).
 const savedReport = ref(null);
 onMounted(async () => {
-  await space.open(ws);
+  try {
+    await space.open(ws);
+  } catch {
+    return; // said above the steps
+  }
   if (ws && !space.changes.length && (space.info?.ahead || 0) > 0) {
     api.commitTests(space.info.head).then((r) => { savedReport.value = r; }).catch(() => {});
   }
@@ -93,11 +98,9 @@ async function runAll() {
       runningNow.value = t;
       try {
         const [dmn, tests] = await Promise.all([api.readDmn(ws, t), api.readTests(ws, t)]);
-        const status = await api.runTests(t, dmn.content, tests.content);
-        const cases = status.tests || [];
-        const passed = status.result === 'passed' && !status.error;
-        if (!passed) failing++;
-        app.recordVerdict(ws, t, { passed, failed: cases.filter((c) => !c.passed).length, total: cases.length, tests: cases, error: status.error || null });
+        const verdict = verdictOf(await api.runTests(t, dmn.content, tests.content));
+        if (!verdict.passed) failing++;
+        app.recordVerdict(ws, t, verdict);
       } catch (error) {
         failing++;
         app.recordVerdict(ws, t, { passed: false, failed: 0, total: 0, tests: [], error: error.message });

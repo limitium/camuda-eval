@@ -5,4 +5,4 @@ data
 .impeccable
 .git
 **/*.log
-backend/src/main/resources/static
+.claude

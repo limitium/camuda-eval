@@ -3,350 +3,298 @@ package limitium.art.camunda.evaluator;
 import org.camunda.bpm.dmn.engine.DmnDecision;
 import org.camunda.bpm.dmn.engine.DmnDecisionResult;
 import org.camunda.bpm.dmn.engine.DmnEngine;
-import org.camunda.bpm.dmn.engine.delegate.*;
+import org.camunda.bpm.dmn.engine.delegate.DmnDecisionEvaluationEvent;
+import org.camunda.bpm.dmn.engine.delegate.DmnDecisionEvaluationListener;
+import org.camunda.bpm.dmn.engine.delegate.DmnDecisionTableEvaluationEvent;
+import org.camunda.bpm.dmn.engine.delegate.DmnEvaluatedDecisionRule;
+import org.camunda.bpm.dmn.engine.impl.DefaultDmnEngineConfiguration;
+import org.camunda.bpm.dmn.engine.impl.hitpolicy.DefaultHitPolicyHandlerRegistry;
+import org.camunda.bpm.dmn.engine.impl.hitpolicy.DmnHitPolicyException;
+import org.camunda.bpm.dmn.engine.impl.hitpolicy.HitPolicyEntry;
+import org.camunda.bpm.dmn.engine.impl.spi.hitpolicy.DmnHitPolicyHandler;
+import org.camunda.bpm.dmn.engine.impl.spi.hitpolicy.DmnHitPolicyHandlerRegistry;
 import org.camunda.bpm.engine.variable.VariableMap;
-import java.util.Map;
-import java.util.LinkedHashMap;
-
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.List;
+import org.camunda.bpm.engine.variable.Variables;
+import org.camunda.bpm.model.dmn.BuiltinAggregator;
 import org.camunda.bpm.model.dmn.Dmn;
 import org.camunda.bpm.model.dmn.DmnModelInstance;
+import org.camunda.bpm.model.dmn.HitPolicy;
 import org.camunda.bpm.model.dmn.instance.Decision;
 import org.camunda.bpm.model.dmn.instance.DecisionTable;
+import org.camunda.bpm.model.dmn.instance.InputEntry;
+import org.camunda.bpm.model.dmn.instance.OutputEntry;
 import org.camunda.bpm.model.dmn.instance.Rule;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.Collection;
-import java.nio.file.Path;
-import java.nio.file.Files;
-import java.io.IOException;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
+/**
+ * Evaluates DMN decisions with Camunda's engine, FEEL only (see {@link DmnSafety}).
+ *
+ * <p>Thread-safe: one instance, and so one engine, can serve every caller at once. Everything an
+ * evaluation did comes back with its result in an {@link Evaluation}; nothing accumulates here.
+ */
 public class DmnEvaluator {
-    private final DnmEvaluationEvenCollector listener;
-    private final DmnEngine dmnEngine;
-    private boolean collectCoverage = false;
-    private final List<CoverageEvent> coverageEvents = new ArrayList<>();
 
-    static class DnmEvaluationEvenCollector implements DmnDecisionTableEvaluationListener {
+    private static final Logger LOGGER = LoggerFactory.getLogger(DmnEvaluator.class);
+    /** How a parsed source is named in messages when it did not come from a file. */
+    private static final String GIVEN_DMN = "the given DMN";
 
-        private List<DmnDecisionTableEvaluationEvent> events = new ArrayList<>();
+    private final DmnEngine engine;
+    private final EvaluationHandOver handOver = new EvaluationHandOver();
+
+    /**
+     * The engine reports an evaluation to listeners, not to the caller. The report is handed to the
+     * thread that asked, which takes it right after the call: listeners run on that same thread.
+     */
+    private static final class EvaluationHandOver implements DmnDecisionEvaluationListener {
+        private final ThreadLocal<DmnDecisionEvaluationEvent> event = new ThreadLocal<DmnDecisionEvaluationEvent>();
 
         @Override
-        public void notify(DmnDecisionTableEvaluationEvent event) {
-            this.events.add(event);
-        }
-
-
-        public List<DmnDecisionTableEvaluationEvent> getEvents() {
-            return events;
-        }
-
-        public void clearEvents() {
-            this.events.clear();
+        public void notify(DmnDecisionEvaluationEvent evaluation) {
+            event.set(evaluation);
         }
     }
 
-    public static class DmnDecisionEvaluator {
-        private final DmnDecision dmnDecision;
-        private final DmnEvaluator dmnEvaluator;
+    public DmnEvaluator() {
+        DefaultDmnEngineConfiguration configuration = DmnSafety.feelOnly(
+                (DefaultDmnEngineConfiguration) DefaultDmnEngineConfiguration.createDefaultDmnEngineConfiguration());
+        configuration.setCustomPostDecisionEvaluationListeners(
+                Collections.<DmnDecisionEvaluationListener>singletonList(handOver));
+        configuration.getTransformer().setHitPolicyHandlerRegistry(new NamingHitPolicies());
+        engine = configuration.buildEngine();
+    }
 
-        private static final Logger LOGGER = LoggerFactory.getLogger(DmnDecisionEvaluator.class);
+    /** One decision, ready to evaluate any number of times, from any thread. */
+    public static final class DmnDecisionEvaluator {
+        private final DmnDecision decision;
+        private final DmnEvaluator evaluator;
 
-        public DmnDecisionEvaluator(DmnDecision dmnDecision, DmnEvaluator dmnEvaluator) {
-            this.dmnDecision = dmnDecision;
-            this.dmnEvaluator = dmnEvaluator;
+        DmnDecisionEvaluator(DmnDecision decision, DmnEvaluator evaluator) {
+            this.decision = decision;
+            this.evaluator = evaluator;
+        }
+
+        /** The decision's id. */
+        public String key() {
+            return decision.getKey();
         }
 
         /** The decision's name as its table shows it, or its id when it has none. */
         public String name() {
-            return dmnDecision.getName() != null && !dmnDecision.getName().trim().isEmpty() ? dmnDecision.getName() : dmnDecision.getKey();
+            return decision.getName() != null && !decision.getName().trim().isEmpty() ? decision.getName() : decision.getKey();
         }
 
-        public DmnDecisionResult evaluate(VariableMap vars) {
+        /**
+         * Evaluates the decision and every decision it requires.
+         *
+         * <p>A variable present with a null value is a value, FEEL's null; a variable missing altogether
+         * makes the engine refuse any expression that reads it. So pass null for "no value".
+         *
+         * @param variables values by name; null means none
+         * @return what happened, including when no rule matched
+         * @throws DmnHitPolicyViolationException when a table's hit policy refuses the rules that matched
+         * @throws DmnEvaluationException         when the engine cannot evaluate an expression
+         */
+        public Evaluation evaluate(Map<String, ?> variables) {
+            VariableMap vars = Variables.createVariables();
+            if (variables != null) {
+                vars.putAll(variables);
+            }
+            Evaluation evaluation;
             try {
-                dmnEvaluator.listener.clearEvents();
-                DmnDecisionResult dmnDecisionResultEntries = dmnEvaluator.dmnEngine.evaluateDecision(dmnDecision, vars);
-                List<DmnDecisionTableEvaluationEvent> events = new ArrayList<>(dmnEvaluator.listener.getEvents());
-                dmnEvaluator.listener.clearEvents();
-                if (events.isEmpty()) {
-                    throw new DmnAmbiguousEvaluationException("No evaluation events for decision: " + dmnDecision.getKey());
-                }
-                boolean anyRuleMatched = events.stream().anyMatch(evt -> !evt.getMatchingRules().isEmpty());
-                if (!anyRuleMatched) {
-                    throw new DmnAmbiguousEvaluationException("No rules matched for decision: " + dmnDecision.getKey());
-                }
-                if (dmnEvaluator.collectCoverage) {
-                    for (DmnDecisionTableEvaluationEvent evt : events) {
-                        for (DmnEvaluatedDecisionRule rule : evt.getMatchingRules()) {
-                            Map<String, Object> paramCopy = new LinkedHashMap<>();
-                            for (String key : vars.keySet()) {
-                                paramCopy.put(key, vars.get(key));
-                            }
-                            dmnEvaluator.coverageEvents.add(new CoverageEvent(
-                                    evt.getDecisionTable().getKey(),
-                                    rule.getId(),
-                                    paramCopy
-                            ));
-                        }
-                    }
-                }
-                printHistory(events);
-                return dmnDecisionResultEntries;
-            } catch (DmnAmbiguousEvaluationException e) {
+                DmnDecisionResult result = evaluator.engine.evaluateDecision(decision, vars);
+                evaluation = new Evaluation(decision.getKey(), result, evaluator.handOver.event.get());
+            } catch (DmnEvaluationException e) {
                 throw e;
-            } catch (Exception e) {
-                throw new DmnEvaluationException("Error evaluating decision: " + dmnDecision.getKey(), e);
+            } catch (RuntimeException e) {
+                throw new DmnEvaluationException("Error evaluating decision '" + decision.getKey() + "'", e);
+            } finally {
+                evaluator.handOver.event.remove();
+            }
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug(evaluation.toJson());
+            }
+            return evaluation;
+        }
+    }
+
+    // --- loading ---------------------------------------------------------------------------------
+
+    public DmnDecisionEvaluator loadRule(Path dmnFile, String decisionKey) {
+        return find(load(read(dmnFile)), decisionKey, "DMN file " + dmnFile);
+    }
+
+    public DmnDecisionEvaluator loadRuleFromString(String dmnXml, String decisionKey) {
+        return find(load(stream(dmnXml)), decisionKey, GIVEN_DMN);
+    }
+
+    /**
+     * Every decision of the file, by id in document order, from one parse. Decisions that require
+     * others are linked to them, so any of them can be evaluated with its chain.
+     */
+    public Map<String, DmnDecisionEvaluator> loadDecisionsFromString(String dmnXml) {
+        return load(stream(dmnXml));
+    }
+
+    public List<String> loadAllDecisionKeys(Path dmnFile) {
+        return decisionKeys(Dmn.readModelFromStream(read(dmnFile)));
+    }
+
+    public List<String> loadAllDecisionKeysFromString(String dmnXml) {
+        return decisionKeys(Dmn.readModelFromStream(stream(dmnXml)));
+    }
+
+    /** The rules of a decision table in table order; none for a decision that is not a table. */
+    public List<RuleInfo> loadAllRules(Path dmnFile, String decisionKey) {
+        return rules(Dmn.readModelFromStream(read(dmnFile)), decisionKey, "DMN file " + dmnFile);
+    }
+
+    /** The rules of a decision table in table order; none for a decision that is not a table. */
+    public List<RuleInfo> loadAllRulesFromString(String dmnXml, String decisionKey) {
+        return rules(Dmn.readModelFromStream(stream(dmnXml)), decisionKey, GIVEN_DMN);
+    }
+
+    /** Reads, checks and parses a file once; every way of loading a decision to evaluate comes here. */
+    private Map<String, DmnDecisionEvaluator> load(InputStream in) {
+        DmnModelInstance model = Dmn.readModelFromStream(in);
+        DmnSafety.requireFeelOnly(model);
+        Map<String, DmnDecisionEvaluator> decisions = new LinkedHashMap<String, DmnDecisionEvaluator>();
+        for (DmnDecision decision : engine.parseDecisions(model)) {
+            decisions.put(decision.getKey(), new DmnDecisionEvaluator(decision, this));
+        }
+        return Collections.unmodifiableMap(decisions);
+    }
+
+    private static DmnDecisionEvaluator find(Map<String, DmnDecisionEvaluator> decisions, String key, String source) {
+        DmnDecisionEvaluator decision = decisions.get(key);
+        if (decision == null) {
+            throw new DmnDecisionNotFoundException(key, source, decisions.keySet());
+        }
+        return decision;
+    }
+
+    private static List<String> decisionKeys(DmnModelInstance model) {
+        List<String> keys = new ArrayList<String>();
+        for (Decision decision : model.getModelElementsByType(Decision.class)) {
+            keys.add(decision.getId());
+        }
+        return keys;
+    }
+
+    private static List<RuleInfo> rules(DmnModelInstance model, String decisionKey, String source) {
+        Decision decision = null;
+        for (Decision candidate : model.getModelElementsByType(Decision.class)) {
+            if (decisionKey.equals(candidate.getId())) {
+                decision = candidate;
             }
         }
-
-        // Convenience typed evaluators
-        public String evaluateToString(VariableMap vars) {
-            Object v = evaluate(vars).getSingleResult().getSingleEntry();
-            return v == null ? null : String.valueOf(v);
+        if (decision == null) {
+            throw new DmnDecisionNotFoundException(decisionKey, source, decisionKeys(model));
         }
-
-        public Boolean evaluateToBoolean(VariableMap vars) {
-            Object v = evaluate(vars).getSingleResult().getSingleEntry();
-            if (v == null) return null;
-            if (v instanceof Boolean) return (Boolean) v;
-            if (v instanceof String) return Boolean.valueOf((String) v);
-            throw new IllegalStateException("Decision '" + dmnDecision.getKey() + "' did not return a boolean-compatible value: " + v.getClass().getName());
-        }
-
-        public Number evaluateToNumber(VariableMap vars) {
-            Object v = evaluate(vars).getSingleResult().getSingleEntry();
-            if (v == null) return null;
-            if (v instanceof Number) return (Number) v;
-            if (v instanceof String) {
-                try {
-                    return new java.math.BigDecimal((String) v);
-                } catch (NumberFormatException e) {
-                    throw new IllegalStateException("Decision '" + dmnDecision.getKey() + "' returned non-numeric string: " + v);
-                }
-            }
-            throw new IllegalStateException("Decision '" + dmnDecision.getKey() + "' did not return a numeric value: " + v.getClass().getName());
-        }
-
-        public String evaluateToString(java.util.Map<String, Object> vars) {
-            org.camunda.bpm.engine.variable.VariableMap map = org.camunda.bpm.engine.variable.Variables.createVariables();
-            if (vars != null) vars.forEach(map::putValue);
-            return evaluateToString(map);
-        }
-
-        public Boolean evaluateToBoolean(java.util.Map<String, Object> vars) {
-            org.camunda.bpm.engine.variable.VariableMap map = org.camunda.bpm.engine.variable.Variables.createVariables();
-            if (vars != null) vars.forEach(map::putValue);
-            return evaluateToBoolean(map);
-        }
-
-        public Number evaluateToNumber(java.util.Map<String, Object> vars) {
-            org.camunda.bpm.engine.variable.VariableMap map = org.camunda.bpm.engine.variable.Variables.createVariables();
-            if (vars != null) vars.forEach(map::putValue);
-            return evaluateToNumber(map);
-        }
-
-        private void printHistory(List<DmnDecisionTableEvaluationEvent> events) {
-            String decisionKey = dmnDecision.getKey();
-            
-            // Build JSON format for machine processing - minimal overhead
-            StringBuilder json = new StringBuilder(events.size() * 120 + 80);
-            json.append("{\"decision\":\"").append(escapeJson(decisionKey)).append("\",\"events\":[");
-            
-            boolean firstEvent = true;
-            for (DmnDecisionTableEvaluationEvent evt : events) {
-                if (!firstEvent) json.append(',');
-                firstEvent = false;
-                
-                json.append("{\"decisionTable\":\"").append(escapeJson(evt.getDecisionTable().getKey())).append("\",\"inputs\":{");
-                boolean firstInput = true;
-                for (DmnEvaluatedInput inp : evt.getInputs()) {
-                    if (!firstInput) json.append(',');
-                    firstInput = false;
-                    json.append('"').append(escapeJson(inp.getName())).append("\":");
-                    appendJsonValue(json, inp.getValue().getValue());
-                }
-                json.append("},\"matchedRules\":[");
-                boolean firstRule = true;
-                for (DmnEvaluatedDecisionRule rule : evt.getMatchingRules()) {
-                    if (!firstRule) json.append(',');
-                    firstRule = false;
-                    json.append("{\"ruleId\":\"").append(escapeJson(rule.getId())).append("\",\"outputs\":{");
-                    boolean firstOutput = true;
-                    for (Map.Entry<String, DmnEvaluatedOutput> entry : rule.getOutputEntries().entrySet()) {
-                        if (!firstOutput) json.append(',');
-                        firstOutput = false;
-                        json.append('"').append(escapeJson(entry.getKey())).append("\":");
-                        appendJsonValue(json, entry.getValue().getValue().getValue());
-                    }
-                    json.append("}}");
-                }
-                json.append("]}");
-            }
-            json.append("]}");
-            
-            LOGGER.info(json.toString());
-        }
-        
-        private void appendJsonValue(StringBuilder sb, Object value) {
-            if (value == null) {
-                sb.append("null");
-            } else if (value instanceof String) {
-                sb.append('"').append(escapeJson((String) value)).append('"');
-            } else if (value instanceof Number || value instanceof Boolean) {
-                sb.append(value);
-            } else {
-                sb.append('"').append(escapeJson(String.valueOf(value))).append('"');
-            }
-        }
-        
-        private String escapeJson(String str) {
-            if (str == null) return "";
-            StringBuilder sb = new StringBuilder(str.length() + 10);
-            for (int i = 0; i < str.length(); i++) {
-                char c = str.charAt(i);
-                switch (c) {
-                    case '"': sb.append("\\\""); break;
-                    case '\\': sb.append("\\\\"); break;
-                    case '\b': sb.append("\\b"); break;
-                    case '\f': sb.append("\\f"); break;
-                    case '\n': sb.append("\\n"); break;
-                    case '\r': sb.append("\\r"); break;
-                    case '\t': sb.append("\\t"); break;
-                    default:
-                        if (c < 0x20) {
-                            sb.append(String.format("\\u%04x", (int) c));
-                        } else {
-                            sb.append(c);
-                        }
-                        break;
-                }
-            }
-            return sb.toString();
-        }
-        
-    }
-
-    public DmnEvaluator() {
-        listener = new DnmEvaluationEvenCollector();
-        dmnEngine = org.camunda.bpm.dmn.engine.impl.DefaultDmnEngineConfiguration
-                .createDefaultDmnEngineConfiguration()
-                .customPostDecisionTableEvaluationListeners(Arrays.asList(listener))
-                .buildEngine();
-    }
-
-    public DmnDecisionEvaluator loadRule(Path dmnFilePath, String ruleId) {
-        try (InputStream is = Files.newInputStream(dmnFilePath)) {
-            DmnDecision dmnDecision = dmnEngine.parseDecision(ruleId, is);
-            return new DmnDecisionEvaluator(dmnDecision, this);
-        } catch (IOException e) {
-            throw new DmnFileNotFoundException(dmnFilePath.toString());
-        }
-    }
-
-    public void setCollectCoverage(boolean collect) {
-        this.collectCoverage = collect;
-    }
-
-    public List<CoverageEvent> getCoverageEvents() {
-        return new ArrayList<>(coverageEvents);
-    }
-
-    public List<String> loadAllDecisionKeys(Path dmnFilePath) {
-        try (InputStream is = Files.newInputStream(dmnFilePath)) {
-            DmnModelInstance modelInstance = Dmn.readModelFromStream(is);
-            List<String> decisionKeys = new ArrayList<>();
-            for (Decision decision : modelInstance.getModelElementsByType(Decision.class)) {
-                decisionKeys.add(decision.getId());
-            }
-            return decisionKeys;
-        } catch (IOException e) {
-            throw new DmnFileNotFoundException(dmnFilePath.toString());
-        }
-    }
-
-    public List<RuleInfo> loadAllRules(Path dmnFilePath, String decisionKey) {
-        try (InputStream is = Files.newInputStream(dmnFilePath)) {
-            DmnModelInstance modelInstance = Dmn.readModelFromStream(is);
-            Decision decision = modelInstance.getModelElementById(decisionKey);
-            if (decision == null) throw new DmnDecisionNotFoundException(decisionKey, dmnFilePath.toString());
-            Collection<DecisionTable> tables = decision.getChildElementsByType(DecisionTable.class);
-            if (tables.isEmpty()) throw new DmnRuleNotFoundException("<any>", decisionKey, dmnFilePath.toString());
-            DecisionTable table = tables.iterator().next();
-            if (table.getRules().isEmpty()) throw new DmnRuleNotFoundException("<none>", decisionKey, dmnFilePath.toString());
-            List<RuleInfo> rules = new ArrayList<>();
-            for (Rule rule : table.getRules()) {
-                List<String> inputEntries = new ArrayList<>();
-                rule.getInputEntries().forEach(e -> inputEntries.add(e.getTextContent()));
-                List<String> outputEntries = new ArrayList<>();
-                rule.getOutputEntries().forEach(e -> outputEntries.add(e.getTextContent()));
-                rules.add(new RuleInfo(rule.getId(), inputEntries, outputEntries));
-            }
-            return rules;
-        } catch (IOException e) {
-            throw new DmnFileNotFoundException(dmnFilePath.toString());
-        }
-    }
-
-    // String-based DMN consumption APIs
-    public DmnDecisionEvaluator loadRuleFromString(String dmnXmlContent, String ruleId) {
-        ByteArrayInputStream is = new ByteArrayInputStream(dmnXmlContent.getBytes(StandardCharsets.UTF_8));
-        DmnDecision dmnDecision = dmnEngine.parseDecision(ruleId, is);
-        return new DmnDecisionEvaluator(dmnDecision, this);
-    }
-
-    public List<String> loadAllDecisionKeysFromString(String dmnXmlContent) {
-        ByteArrayInputStream is = new ByteArrayInputStream(dmnXmlContent.getBytes(StandardCharsets.UTF_8));
-        DmnModelInstance modelInstance = Dmn.readModelFromStream(is);
-        List<String> decisionKeys = new ArrayList<>();
-        for (Decision decision : modelInstance.getModelElementsByType(Decision.class)) {
-            decisionKeys.add(decision.getId());
-        }
-        return decisionKeys;
-    }
-
-    public List<RuleInfo> loadAllRulesFromString(String dmnXmlContent, String decisionKey) {
-        ByteArrayInputStream is = new ByteArrayInputStream(dmnXmlContent.getBytes(StandardCharsets.UTF_8));
-        DmnModelInstance modelInstance = Dmn.readModelFromStream(is);
-        Decision decision = modelInstance.getModelElementById(decisionKey);
-        if (decision == null) throw new DmnDecisionNotFoundException(decisionKey, "<string>");
         Collection<DecisionTable> tables = decision.getChildElementsByType(DecisionTable.class);
-        if (tables.isEmpty()) throw new DmnRuleNotFoundException("<any>", decisionKey, "<string>");
-        DecisionTable table = tables.iterator().next();
-        if (table.getRules().isEmpty()) throw new DmnRuleNotFoundException("<none>", decisionKey, "<string>");
-        List<RuleInfo> rules = new ArrayList<>();
-        for (Rule rule : table.getRules()) {
-            List<String> inputEntries = new ArrayList<>();
-            rule.getInputEntries().forEach(e -> inputEntries.add(e.getTextContent()));
-            List<String> outputEntries = new ArrayList<>();
-            rule.getOutputEntries().forEach(e -> outputEntries.add(e.getTextContent()));
+        if (tables.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<RuleInfo> rules = new ArrayList<RuleInfo>();
+        for (Rule rule : tables.iterator().next().getRules()) {
+            List<String> inputEntries = new ArrayList<String>();
+            for (InputEntry entry : rule.getInputEntries()) {
+                inputEntries.add(entry.getTextContent());
+            }
+            List<String> outputEntries = new ArrayList<String>();
+            for (OutputEntry entry : rule.getOutputEntries()) {
+                outputEntries.add(entry.getTextContent());
+            }
             rules.add(new RuleInfo(rule.getId(), inputEntries, outputEntries));
         }
         return rules;
     }
 
-    // Coverage event structure
-    public static class CoverageEvent {
-        public final String decisionKey;
-        public final String ruleId;
-        public final Map<String, Object> parameters;
-        public CoverageEvent(String decisionKey, String ruleId, Map<String, Object> parameters) {
-            this.decisionKey = decisionKey;
-            this.ruleId = ruleId;
-            this.parameters = parameters;
+    private static InputStream stream(String dmnXml) {
+        return new ByteArrayInputStream(dmnXml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Bytes rather than a string, so the parser honours the encoding the file declares. */
+    private static InputStream read(Path dmnFile) {
+        try {
+            return new ByteArrayInputStream(Files.readAllBytes(dmnFile));
+        } catch (NoSuchFileException e) {
+            throw new DmnFileNotFoundException(dmnFile.toString(), e);
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not read DMN file " + dmnFile, e);
         }
     }
 
-    // Rule info structure
+    // --- hit policies ----------------------------------------------------------------------------
+
+    /**
+     * The engine's own hit policies, except that a refusal names the rules it refused as data. The
+     * engine puts them only into its message, as the rules' toString; callers pointing at the rules
+     * would have to parse that.
+     */
+    private static final class NamingHitPolicies implements DmnHitPolicyHandlerRegistry {
+        private final DmnHitPolicyHandlerRegistry builtIn = new DefaultHitPolicyHandlerRegistry();
+
+        @Override
+        public DmnHitPolicyHandler getHandler(HitPolicy hitPolicy, BuiltinAggregator aggregator) {
+            final DmnHitPolicyHandler handler = builtIn.getHandler(hitPolicy, aggregator);
+            if (handler == null) {
+                return null;
+            }
+            return new DmnHitPolicyHandler() {
+                @Override
+                public DmnDecisionTableEvaluationEvent apply(DmnDecisionTableEvaluationEvent event) {
+                    try {
+                        return handler.apply(event);
+                    } catch (DmnHitPolicyException e) {
+                        List<String> ids = new ArrayList<String>();
+                        for (DmnEvaluatedDecisionRule rule : event.getMatchingRules()) {
+                            ids.add(rule.getId());
+                        }
+                        throw new DmnHitPolicyViolationException(event.getDecisionTable().getKey(),
+                                name(handler.getHitPolicyEntry()), ids, e);
+                    }
+                }
+
+                @Override
+                public HitPolicyEntry getHitPolicyEntry() {
+                    return handler.getHitPolicyEntry();
+                }
+            };
+        }
+
+        @Override
+        public void addHandler(HitPolicy hitPolicy, BuiltinAggregator aggregator, DmnHitPolicyHandler handler) {
+            builtIn.addHandler(hitPolicy, aggregator, handler);
+        }
+
+        private static String name(HitPolicyEntry entry) {
+            return entry.getHitPolicy() + (entry.getAggregator() == null ? "" : " " + entry.getAggregator());
+        }
+    }
+
+    // --- values and errors -----------------------------------------------------------------------
+
     public static class RuleInfo {
         public final String ruleId;
         public final List<String> inputEntries;
         public final List<String> outputEntries;
+
         public RuleInfo(String ruleId, List<String> inputEntries, List<String> outputEntries) {
             this.ruleId = ruleId;
             this.inputEntries = inputEntries;
@@ -354,20 +302,56 @@ public class DmnEvaluator {
         }
     }
 
-    // Custom exceptions
     public static class DmnFileNotFoundException extends RuntimeException {
-        public DmnFileNotFoundException(String file) { super("DMN file not found: " + file); }
+        public DmnFileNotFoundException(String file, Throwable cause) {
+            super("DMN file not found: " + file, cause);
+        }
     }
+
     public static class DmnDecisionNotFoundException extends RuntimeException {
-        public DmnDecisionNotFoundException(String decision, String file) { super("Decision '" + decision + "' not found in DMN file: " + file); }
+        public DmnDecisionNotFoundException(String decision, String source, Collection<String> decisions) {
+            super("Decision '" + decision + "' is not in " + source
+                    + (decisions.isEmpty() ? ", which has no decisions" : "; its decisions are " + decisions));
+        }
     }
-    public static class DmnRuleNotFoundException extends RuntimeException {
-        public DmnRuleNotFoundException(String rule, String decision, String file) { super("Rule '" + rule + "' not found in decision '" + decision + "' in DMN file: " + file); }
-    }
-    public static class DmnAmbiguousEvaluationException extends RuntimeException {
-        public DmnAmbiguousEvaluationException(String message) { super(message); }
-    }
+
+    /** The engine could not evaluate a decision; the cause is the engine's own error. */
     public static class DmnEvaluationException extends RuntimeException {
-        public DmnEvaluationException(String message, Throwable cause) { super(message, cause); }
+        public DmnEvaluationException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
-} 
+
+    /**
+     * A table's hit policy refused the rules that matched: under "unique" more than one matched, under
+     * "any" they gave different results, or a "collect" aggregation could not combine their values.
+     */
+    public static class DmnHitPolicyViolationException extends DmnEvaluationException {
+        /** The decision whose table refused. */
+        public final String decisionKey;
+        /** As DMN names it, aggregation included, e.g. "UNIQUE" or "COLLECT SUM". */
+        public final String hitPolicy;
+        /** The rules that matched, in table order. */
+        public final List<String> ruleIds;
+
+        public DmnHitPolicyViolationException(String decisionKey, String hitPolicy, List<String> ruleIds, Throwable cause) {
+            super(describe(decisionKey, hitPolicy, ruleIds, cause), cause);
+            this.decisionKey = decisionKey;
+            this.hitPolicy = hitPolicy;
+            this.ruleIds = Collections.unmodifiableList(new ArrayList<String>(ruleIds));
+        }
+
+        private static String describe(String decisionKey, String hitPolicy, List<String> ruleIds, Throwable cause) {
+            if ("UNIQUE".equals(hitPolicy)) {
+                return "decision '" + decisionKey + "' allows one rule to match (hit policy UNIQUE), but rules "
+                        + ruleIds + " matched";
+            }
+            if ("ANY".equals(hitPolicy)) {
+                return "the rules of decision '" + decisionKey + "' that match must give the same result (hit policy ANY), but rules "
+                        + ruleIds + " differ";
+            }
+            return "decision '" + decisionKey + "' (hit policy " + hitPolicy + ") could not combine rules " + ruleIds
+                    + ": " + cause.getMessage();
+        }
+    }
+}

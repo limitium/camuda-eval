@@ -17,10 +17,26 @@ import { app, purposeOf, spacePath } from '../store';
  * The instructions the model works under are the server's, not the screen's: a screen sends facts.
  */
 const KEPT = 40;
+// A proposal that acts on the server (deploy, publish, commit, tag, a button…) can be confirmed only
+// for a while: what it was checked against moves on. Edits to the table on screen are checked again
+// when confirmed, and opening a place changes nothing, so those do not expire.
+const ACTS_FOR = 5 * 60 * 1000;
+const CHECKED_WHEN_CONFIRMED = new Set(['go', 'add_rule', 'add_test', 'change_cell', 'remove_rule']);
 
 function restore() {
   try {
-    return JSON.parse(sessionStorage.getItem('assistant') || 'null') || {};
+    const kept = JSON.parse(sessionStorage.getItem('assistant') || 'null') || {};
+    // After a reload nothing proposed before it can be confirmed; one that was running has an outcome
+    // only the screen can tell.
+    for (const m of Array.isArray(kept.messages) ? kept.messages : []) {
+      if (!m.proposal || m.status === 'done') continue;
+      m.restored = true;
+      if (m.status === 'running') {
+        m.status = 'failed';
+        m.statusText = 'the page was reloaded while it ran — the screen shows what came of it';
+      }
+    }
+    return kept;
   } catch {
     return {};
   }
@@ -51,10 +67,12 @@ export const assistant = reactive({
   },
 
   /** Asks about the screen at `route`; the answer is appended to the conversation. */
-  async ask(text, route, task = null) {
+  async ask(text, route) {
     const question = String(text || '').trim();
     if (!question || this.busy) return;
     const page = pageOf(route);
+    // The screen it is asked on: the answer may be on its way while the person moves on.
+    const where = route.fullPath.split('?')[0];
     this.messages.push({ role: 'user', text: question, page, at: Date.now() });
     keep();
     this.busy = true;
@@ -63,7 +81,7 @@ export const assistant = reactive({
       const history = this.messages
         .filter((m) => !m.error)
         .map((m) => ({ role: m.role, content: m.role === 'assistant' ? m.turn || m.text : m.text }));
-      const reply = await api.assistant(page, context, history, xml, task);
+      const reply = await api.assistant(page, context, history, xml);
       this.messages.push({
         role: 'assistant',
         text: reply.answer || '',
@@ -72,7 +90,7 @@ export const assistant = reactive({
         refused: reply.refused || null,
         review: reply.review || null,
         page,
-        where: route.fullPath.split('?')[0],
+        where,
         at: Date.now(),
         seconds: reply.seconds
       });
@@ -84,12 +102,6 @@ export const assistant = reactive({
     }
   },
 
-  /** The work space's changes, reviewed by the app and summed up. */
-  review(route) {
-    this.open = true;
-    return this.ask('Review my changes', route, 'review');
-  },
-
   /** A commit message for what changed, keeping the person's own words; null when there is nothing to commit. */
   async commitMessage(route, draft) {
     const { context } = this.contextFor(route);
@@ -97,15 +109,29 @@ export const assistant = reactive({
     return reply.message || null;
   },
 
-  /** A proposal can be confirmed while the screen it was made on is open, once. */
+  /** Too old to be confirmed: proposed before a reload, or acting on the server and proposed a while ago. */
+  expired(message) {
+    const p = message.proposal;
+    if (!p || CHECKED_WHEN_CONFIRMED.has(p.type)) return false;
+    return !!message.restored || !(Date.now() - (message.at || 0) < ACTS_FOR);
+  },
+
+  /** A proposal can be confirmed while the screen it was made on is open, once, until it expires. */
   canApply(message, route) {
     const p = message.proposal;
     if (!p || ['running', 'done'].includes(message.status) || message.where !== route.fullPath.split('?')[0]) return false;
+    if (this.expired(message)) return false;
     return p.type === 'press' || p.type === 'go' || !!this.screen?.actions?.[p.type];
   },
 
   /** Runs a confirmed proposal: the screen's own code, a bottom-bar button, or opening a place. */
   async apply(message, route, router, variant = null) {
+    if (this.expired(message) && !['running', 'done'].includes(message.status)) {
+      message.status = 'failed';
+      message.statusText = 'it was proposed too long ago — ask again';
+      keep();
+      return;
+    }
     if (!this.canApply(message, route)) return;
     const p = message.proposal;
     message.status = 'running';
@@ -114,7 +140,8 @@ export const assistant = reactive({
       if (p.type === 'press') {
         const button = bar.pressable.find((b) => b.label === p.button);
         if (!button) throw new Error(`${p.button} cannot be pressed now`);
-        await bar.press(button);
+        const failed = await bar.press(button);
+        if (failed) throw failed;
       } else if (p.type === 'go') {
         const to = placesOf(route, this.screen)[p.place];
         if (!to) throw new Error(`${p.place} cannot be opened from here`);
@@ -139,7 +166,7 @@ export const assistant = reactive({
       context.workSpace = {
         branch: s.id,
         startedBy: s.owner,
-        purpose: purposeOf(s, app.info.mainBranch),
+        purpose: purposeOf(s),
         buildsOn: s.baseline,
         mergesInto: s.targetLine,
         steps: space.steps.map((st) => `${st.label}${st.done ? ' (done)' : st.failing ? ' (failing)' : st.current ? ' (the next step)' : ''}`),
@@ -156,6 +183,8 @@ export const assistant = reactive({
       Object.assign(context, own);
     }
     context.buttons = bar.pressable.map((b) => b.label);
+    // Buttons that delete or discard: the server puts them on a card marked as such.
+    context.destructiveButtons = bar.pressable.filter((b) => b.danger).map((b) => b.label);
     context.places = Object.keys(placesOf(route, this.screen));
     return { context, xml };
   }

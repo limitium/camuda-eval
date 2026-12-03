@@ -1,27 +1,26 @@
 package limitium.art.camunda.backend.controller;
 
-import jakarta.servlet.http.HttpServletRequest;
 import limitium.art.camunda.backend.config.GitProperties;
+import limitium.art.camunda.backend.config.IdentityFilter;
+import limitium.art.camunda.backend.config.Role;
 import limitium.art.camunda.backend.git.BranchCleanup;
-import limitium.art.camunda.backend.git.UserContext;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import limitium.art.camunda.backend.git.RemoteSync;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Tidying old spaces and release lines. The plan is read first and shown; applying names each item
- * with the head that was shown, and is refused whole if anything moved since. See {@link BranchCleanup}
- * for what may be removed, what is archived and what is never touched.
+ * with the head that was shown, and is refused whole (PLAN_CHANGED, with the fresh plan) if anything
+ * moved since. See {@link BranchCleanup} for what may be removed, what is archived and what is never
+ * touched.
  */
 @RestController
 @RequestMapping("/api/cleanup")
@@ -29,19 +28,14 @@ public class CleanupController {
 
     private final BranchCleanup cleanup;
     private final GitProperties properties;
-    private final UserContext users;
+    private final RemoteSync sync;
+    private final Role role;
 
-    @Value("${dmn.role:author}")
-    private String role;
-
-    private final limitium.art.camunda.backend.git.RemoteSync sync;
-
-    public CleanupController(BranchCleanup cleanup, GitProperties properties, UserContext users,
-                             limitium.art.camunda.backend.git.RemoteSync sync) {
-        this.sync = sync;
+    public CleanupController(BranchCleanup cleanup, GitProperties properties, RemoteSync sync, Role role) {
         this.cleanup = cleanup;
         this.properties = properties;
-        this.users = users;
+        this.sync = sync;
+        this.role = role;
     }
 
     public static class ApplyRequest {
@@ -54,81 +48,52 @@ public class CleanupController {
     }
 
     @GetMapping
-    public ResponseEntity<?> plan() {
+    public Map<String, Object> plan() throws Exception {
+        if (!properties.isEnabled()) {
+            throw new ApiException("NO_GIT", "this instance keeps no git history, so there is nothing to tidy");
+        }
         if (sync.enabled()) {
             sync.run(); // tidy against what every instance sees
         }
-        if (!properties.isEnabled()) {
-            return error(HttpStatus.NOT_FOUND, "this instance keeps no git history, so there is nothing to tidy");
-        }
-        try {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("plan", cleanup.plan());
-            body.put("archived", cleanup.archived());
-            return ResponseEntity.ok(body);
-        } catch (Exception e) {
-            return error(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage());
-        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("plan", cleanup.plan());
+        body.put("archived", cleanup.archived());
+        return body;
     }
 
     @PostMapping("/apply")
-    public ResponseEntity<?> apply(@RequestBody ApplyRequest request, HttpServletRequest http) {
-        ResponseEntity<?> refused = refuse();
-        if (refused != null) {
-            return refused;
-        }
+    public Map<String, Object> apply(@RequestBody ApplyRequest request, @RequestAttribute(IdentityFilter.USER) String user) throws Exception {
+        authorOnly();
         if (request == null || request.items == null || request.items.isEmpty()) {
-            return error(HttpStatus.BAD_REQUEST, "choose what to tidy");
+            throw ApiException.badRequest("choose what to tidy");
         }
-        String by = users.require(http);
-        try {
-            List<String> done = cleanup.apply(request.items, by);
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("done", done);
-            body.put("plan", cleanup.plan());
-            body.put("archived", cleanup.archived());
-            return ResponseEntity.ok(body);
-        } catch (BranchCleanup.PlanChanged e) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("code", "PLAN_CHANGED");
-            body.put("error", e.getMessage());
-            body.put("plan", e.plan);
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
-        } catch (Exception e) {
-            return error(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage());
-        }
+        List<String> done = cleanup.apply(request.items, user);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("done", done);
+        body.put("plan", cleanup.plan());
+        body.put("archived", cleanup.archived());
+        return body;
     }
 
     @PostMapping("/restore")
-    public ResponseEntity<?> restore(@RequestBody RestoreRequest request, HttpServletRequest http) {
-        ResponseEntity<?> refused = refuse();
-        if (refused != null) {
-            return refused;
-        }
-        users.require(http);
+    public Object restore(@RequestBody RestoreRequest request) throws Exception {
+        authorOnly();
         try {
-            return ResponseEntity.ok(cleanup.restore(request.ref));
+            return cleanup.restore(request.ref);
         } catch (IllegalArgumentException e) {
-            return error(HttpStatus.NOT_FOUND, e.getMessage());
+            throw ApiException.notFound(e.getMessage());
         } catch (IllegalStateException e) {
-            return error(HttpStatus.CONFLICT, e.getMessage());
-        } catch (Exception e) {
-            return error(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage());
+            throw ApiException.conflict(e.getMessage());
         }
     }
 
     /** A deploy-only instance changes nothing in the history. */
-    private ResponseEntity<?> refuse() {
+    private void authorOnly() {
         if (!properties.isEnabled()) {
-            return error(HttpStatus.NOT_FOUND, "this instance keeps no git history");
+            throw ApiException.noGit();
         }
-        if ("deployer".equals(role)) {
-            return error(HttpStatus.FORBIDDEN, "this instance only deploys");
+        if (role.deploysOnly()) {
+            throw ApiException.deployOnly("this instance only deploys");
         }
-        return null;
-    }
-
-    private ResponseEntity<Map<String, Object>> error(HttpStatus status, String message) {
-        return ResponseEntity.status(status).body(Collections.singletonMap("error", message));
     }
 }

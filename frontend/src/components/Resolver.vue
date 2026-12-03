@@ -17,7 +17,7 @@
     <section class="sticky top-4 grid min-w-0 gap-3 @max-[960px]:static" aria-live="polite">
       <template v-if="current">
         <p class="flex flex-wrap items-center gap-1.5 text-xs text-ink-2">
-          <LineBullet v-if="isLine(current.hop)" :line="current.hop" :main-branch="mainBranch" size="sm" />
+          <LineBullet v-if="isLine(current.hop, mainBranch)" :line="current.hop" :main-branch="mainBranch" size="sm" />
           <span class="font-semibold text-ink">{{ placeName(current.hop) }}</span>
           <span>· {{ current.domain }}</span>
           <span v-if="hopOf(current)?.provisional">· shown as it would be with the earlier merges’ open answers kept as the target branch’s</span>
@@ -75,6 +75,7 @@ import ConflictList from './ConflictList.vue';
 import LineBullet from './LineBullet.vue';
 import RuleGrid from './RuleGrid.vue';
 import { DmnDocument } from '../lib/dmnModel';
+import { isLine } from '../lib/routes';
 import { parseSpec } from '../lib/testSpec';
 
 /*
@@ -100,7 +101,6 @@ watch(conflicts, (list) => {
 }, { immediate: true });
 
 const current = computed(() => conflicts.value.find((c) => c.id === focused.value) || null);
-const isLine = (b) => b === props.mainBranch || /^release\//.test(b || '');
 const hopOf = (c) => props.result.hops.find((h) => h.into === c.hop);
 // Prose ("your pricing") starts a label with a capital; a git name (release/1.0, v1.0.0) stays as git has it.
 const capital = (s) => (/\s/.test(s) ? s.charAt(0).toUpperCase() + s.slice(1) : s);

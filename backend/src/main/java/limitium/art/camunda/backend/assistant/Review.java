@@ -92,13 +92,10 @@ public class Review {
         if (!git.isEnabled() || id == null) {
             throw new Unavailable("there is no work space to review here");
         }
-        Workspace space = null;
-        for (Workspace w : store.workspaces()) {
-            if (w.id.equals(id.toString())) {
-                space = w;
-            }
-        }
-        if (space == null) {
+        Workspace space;
+        try {
+            space = store.describe(id);
+        } catch (GitRuleStore.NoSuchSpace e) {
             throw new Unavailable("there is no work space " + branch);
         }
 
@@ -234,7 +231,7 @@ public class Review {
         // Every new or changed rule must be able to apply.
         for (Map.Entry<String, Set<String>> e : touched.entrySet()) {
             for (String ruleId : e.getValue()) {
-                String blocked = ProposalCheck.reach(xmlAfter, e.getKey(), ruleId);
+                String blocked = ProposalCheck.reach(xmlAfter, e.getKey(), ruleId, tests);
                 if (blocked != null) {
                     result.findings.add(new Finding("problem", domain, nameOf(diff, e.getKey()) + ": " + blocked));
                 }
@@ -247,7 +244,7 @@ public class Review {
             return;
         }
         try {
-            TestStatistics stats = tests.runYamlTests(xmlAfter, yamlAfter, null);
+            TestStatistics stats = tests.runYamlTestsWithinLimit(xmlAfter, yamlAfter);
             result.testsTotal += stats.totalTests;
             result.testsPassed += stats.passedTests;
             for (TestResult t : stats.results) {

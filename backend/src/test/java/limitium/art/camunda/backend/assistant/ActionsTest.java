@@ -1,5 +1,7 @@
 package limitium.art.camunda.backend.assistant;
 
+import limitium.art.camunda.backend.service.TestExecutionService;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
@@ -46,6 +48,18 @@ class ActionsTest {
         assertTrue(unknown.contains("`v1.0.0`, `v1.0.1`"), unknown);
         String none = check("{\"tags\":[]}", "{\"type\":\"deploy\",\"tag\":\"v1.0.0\"}").problems.toString();
         assertTrue(none.contains("no tag to deploy here yet"), none);
+    }
+
+    @Test
+    @DisplayName("pressing a button the screen marks destructive is confirmed on a loud card; any other quietly")
+    void destructivePressIsLoud() throws Exception {
+        String space = "{\"buttons\":[\"Delete this work space\",\"Commit changes\"],\"destructiveButtons\":[\"Delete this work space\"]}";
+        ProposalCheck.Outcome delete = check(space, "{\"type\":\"press\",\"button\":\"delete this work space\"}");
+        assertTrue(delete.ok(), delete.problems.toString());
+        assertTrue(delete.proposal.path("card").path("loud").asBoolean());
+        assertFalse(check(space, "{\"type\":\"press\",\"button\":\"Commit changes\"}").proposal.path("card").path("loud").asBoolean());
+        assertFalse(check("{\"buttons\":[\"Delete this work space\"]}", "{\"type\":\"press\",\"button\":\"Delete this work space\"}")
+                .proposal.path("card").path("loud").asBoolean(), "a screen that marks nothing gets the quiet card");
     }
 
     @Test
@@ -141,7 +155,7 @@ class ActionsTest {
     @Test
     @DisplayName("one cell is checked by the engine and must change; one rule is removed by its number")
     void cellAndRemoval() throws Exception {
-        ProposalCheck tables = new ProposalCheck(JSON.readTree(ProposalCheckTest.CONTEXT), ProposalCheckTest.XML);
+        ProposalCheck tables = new ProposalCheck(JSON.readTree(ProposalCheckTest.CONTEXT), ProposalCheckTest.XML, new TestExecutionService());
         ProposalCheck.Outcome cell = tables.check(JSON.readTree("{\"type\":\"change_cell\",\"table\":\"Fee Code\",\"rule\":1,\"column\":\"Fee Code\",\"value\":\"\\\"US-HUGE\\\"\"}"));
         assertTrue(cell.ok(), cell.problems.toString());
         assertEquals("out", cell.proposal.path("side").asText());
@@ -163,8 +177,8 @@ class ActionsTest {
         String xml = ProposalCheckTest.XML.replace("</decisionTable>",
                 "<rule id=\"late\"><inputEntry id=\"x1\"><text>\"DE\"</text></inputEntry><inputEntry id=\"x2\"><text>-</text></inputEntry><inputEntry id=\"x3\"><text>-</text></inputEntry>"
                         + "<outputEntry id=\"y1\"><text>\"DE\"</text></outputEntry><outputEntry id=\"y2\"><text>\"X\"</text></outputEntry></rule></decisionTable>");
-        String late = ProposalCheck.reach(xml, "FeeCode", "late");
+        String late = ProposalCheck.reach(xml, "FeeCode", "late", new TestExecutionService());
         assertTrue(late != null && late.startsWith("rule 3 never applies: for country \"DE\", rule 2 matches first"), late);
-        assertEquals(null, ProposalCheck.reach(xml, "FeeCode", "r1"));
+        assertEquals(null, ProposalCheck.reach(xml, "FeeCode", "r1", new TestExecutionService()));
     }
 }

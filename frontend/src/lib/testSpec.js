@@ -16,9 +16,28 @@ export const isExpectation = (column) => String(column).trim().startsWith(EXPECT
 export const expectationName = (column) => String(column).trim().slice(EXPECT.length).trim();
 export const expectationColumn = (name) => `${EXPECT} ${name}`;
 
+// Test files are read the way the server reads them (TestSpecReader): YAML 1.1's numbers and nulls,
+// but only true/false are booleans and nothing is a date, so a country code NO or a day 2024-01-15
+// stays the text it is.
+const TRUE_OR_FALSE = /^(?:true|True|TRUE|false|False|FALSE)$/;
+
+function readYaml(text) {
+  const doc = YAML.parseDocument(text, { version: '1.1' });
+  if (doc.errors.length) throw doc.errors[0];
+  YAML.visit(doc, {
+    Scalar(_, node) {
+      if (node.type !== 'PLAIN') return;
+      if (node.value instanceof Date || (typeof node.value === 'boolean' && !TRUE_OR_FALSE.test(node.source))) {
+        node.value = node.source;
+      }
+    }
+  });
+  return doc.toJS();
+}
+
 export function parseSpec(text) {
   if (!text || !text.trim()) return [];
-  const root = YAML.parse(text, { version: '1.1' });
+  const root = readYaml(text);
   const tests = root?.tests;
   if (!Array.isArray(tests)) return [];
   return tests.map((block) => {
@@ -56,7 +75,7 @@ export function fromCellText(text) {
   const trimmed = String(text ?? '').trim();
   if (!trimmed) return null;
   try {
-    const value = YAML.parse(trimmed, { version: '1.1' });
+    const value = readYaml(trimmed);
     if (value === null || ['string', 'number', 'boolean'].includes(typeof value) || Array.isArray(value)) {
       return value;
     }
@@ -79,22 +98,29 @@ export function scalar(value) {
   return needsQuoting(text) ? quote(text) : text;
 }
 
+// Quoted whenever a YAML 1.1 reader could take the text for anything else (a number, a null, yes/no,
+// a date), as the server's writer does, and wherever it would break a [a, b] row.
 function needsQuoting(text) {
   if (!text) return true;
   if (text.trim() !== text) return true;
-  if (/[,[\]{}#:"'\n]/.test(text)) return true;
+  if (/[,[\]{}#:"'\n\r\t]/.test(text)) return true;
   if ('-?&*!>|%@`'.includes(text[0])) return true;
-  if (looksLikeNumber(text)) return true;
-  if (['true', 'false', 'yes', 'no', 'on', 'off'].includes(text.toLowerCase())) return true;
-  return text === '~' || text === 'null';
-}
-
-function looksLikeNumber(text) {
-  return /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?[dDfF]?$/.test(text) || /^[+-]?(Infinity|NaN)$/.test(text);
+  try {
+    return YAML.parse(text, { version: '1.1' }) !== text;
+  } catch {
+    return true;
+  }
 }
 
 function quote(text) {
-  return `"${String(text).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const escaped = String(text)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/[\u0000-\u001f\u007f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+  return `"${escaped}"`;
 }
 
 /** A fresh block for a decision, shaped from what that decision needs supplied and produces. */

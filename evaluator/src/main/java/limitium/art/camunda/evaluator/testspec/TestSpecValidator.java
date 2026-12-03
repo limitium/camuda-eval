@@ -1,9 +1,12 @@
 package limitium.art.camunda.evaluator.testspec;
 
+import limitium.art.camunda.evaluator.diff.DecisionTableReader;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -69,9 +72,11 @@ public final class TestSpecValidator {
             return problems;
         }
 
+        Map<String, DecisionTableReader.Table> tables;
         List<TestSpecHints.DecisionHint> hints;
         try {
-            hints = TestSpecHints.of(dmnXml);
+            tables = DecisionTableReader.read(dmnXml);
+            hints = TestSpecHints.of(tables);
         } catch (RuntimeException e) {
             problems.add(new Problem(Problem.Severity.ERROR, null, null,
                     "could not read the DMN file: " + e.getMessage()));
@@ -90,8 +95,8 @@ public final class TestSpecValidator {
                                 + suggestion(block.decision, decisionIds(hints))));
                 continue;
             }
-            ChainScope scope = ChainScope.of(dmnXml, hint.decision, block.inputColumns);
-            checkBlock(block, hint, scope, renames, problems);
+            ChainScope scope = ChainScope.of(tables, hint.decision, block.inputColumns);
+            checkBlock(block, hint, scope, tables, renames, problems);
         }
 
         for (TestSpecHints.DecisionHint hint : hints) {
@@ -108,7 +113,8 @@ public final class TestSpecValidator {
      * chain there, so a table can be tested alone, with some of its chain, or with all of it.
      */
     private static void checkBlock(DecisionTests block, TestSpecHints.DecisionHint hint, ChainScope scope,
-                                   Renames renames, List<Problem> problems) {
+                                   Map<String, DecisionTableReader.Table> tables, Renames renames,
+                                   List<Problem> problems) {
         List<String> anyInput = new ArrayList<String>(scope.anyInput);
         String table = hint.name != null && !hint.name.isEmpty() ? hint.name : block.decision;
         // Values a condition checks that no column supplies yet: the likely new name of a renamed one.
@@ -118,8 +124,15 @@ public final class TestSpecValidator {
                 unsupplied.add(variable);
             }
         }
+        // Cutting a table takes every result it gives, including ones no condition reads.
+        Set<String> cutResults = new LinkedHashSet<String>();
+        for (String cut : scope.cut) {
+            for (DecisionTableReader.Column column : tables.get(cut).outputs) {
+                cutResults.add(column.expression != null ? column.expression : column.id);
+            }
+        }
         for (String column : block.inputColumns) {
-            if (!scope.anyInput.contains(column)) {
+            if (!scope.anyInput.contains(column) && !cutResults.contains(column)) {
                 String explained = renames.explain(column, anyInput);
                 if (explained.isEmpty() && unsupplied.size() == 1) {
                     explained = " — did you mean '" + unsupplied.get(0) + "'?";
@@ -146,6 +159,31 @@ public final class TestSpecValidator {
                                 + renames.explain(output, hint.outputs)));
             }
         }
+        // A table on the way runs unless the cases supply everything it gives; supplying part of it
+        // looks like a cut but is not, and what the table gives replaces the supplied value.
+        for (Map.Entry<String, Set<String>> partly : scope.partlySupplied.entrySet()) {
+            DecisionTableReader.Table upstream = tables.get(partly.getKey());
+            String upstreamName = upstream.decisionName != null && !upstream.decisionName.isEmpty()
+                    ? upstream.decisionName : upstream.decisionId;
+            List<String> missing = new ArrayList<String>();
+            for (DecisionTableReader.Column column : upstream.outputs) {
+                String name = column.expression != null ? column.expression : column.id;
+                if (!partly.getValue().contains(name)) {
+                    missing.add(name);
+                }
+            }
+            for (String column : partly.getValue()) {
+                if (!scope.anyInput.contains(column)) {
+                    continue; // already an error: nothing checks it
+                }
+                problems.add(new Problem(Problem.Severity.ERROR, block.decision, column,
+                        "'" + column + "' is what " + upstreamName + " gives, and " + upstreamName
+                                + " still runs because these cases do not supply " + listed(missing)
+                                + ", so its result replaces the value supplied here; supply all it gives"
+                                + " to test without it, or remove this column"));
+            }
+        }
+        // The runner supplies null for these, as a case does for an empty cell.
         for (String variable : scope.needed) {
             if (!block.inputColumns.contains(variable)) {
                 problems.add(new Problem(Problem.Severity.WARNING, block.decision, variable,
@@ -165,6 +203,19 @@ public final class TestSpecValidator {
             }
         }
         return false;
+    }
+
+    /** Why a spec with errors cannot run, in one line: its errors' messages, in order. */
+    public static String errorSummary(List<Problem> problems) {
+        StringBuilder why = new StringBuilder("the test cases do not match the tables: ");
+        boolean first = true;
+        for (Problem problem : problems) {
+            if (problem.severity == Problem.Severity.ERROR) {
+                why.append(first ? "" : "; ").append(problem.message);
+                first = false;
+            }
+        }
+        return why.toString();
     }
 
     // --- what actually happened to the name ----------------------------------------------------

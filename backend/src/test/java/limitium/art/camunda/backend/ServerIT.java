@@ -68,8 +68,8 @@ public class ServerIT {
             // Await finish
             await().atMost(30, SECONDS).until(() -> get(http, url("/api/runs/" + runId + "/status")).contains("\"state\" : \"finished\""));
 
-            String log = get(http, url("/api/runs/" + runId + "/log"));
-            assertTrue(log.contains("OK"));
+            String status = get(http, url("/api/runs/" + runId + "/status"));
+            assertTrue(status.contains("\"result\" : \"passed\""), status);
         }
     }
 
@@ -81,22 +81,12 @@ public class ServerIT {
                 .addBinaryBody("yamlContent", YAML_CONTENT.getBytes(StandardCharsets.UTF_8), ContentType.TEXT_PLAIN, dmn.substring(0, dmn.lastIndexOf('.')) + ".yaml")
                 .build();
         post.setEntity(entity);
-        var resp = http.execute(post);
-        try {
-            String body;
-            try {
-                body = EntityUtils.toString(resp.getEntity());
-            } catch (org.apache.hc.core5.http.ParseException e) {
-                throw new IOException(e);
-            }
-            // naive extraction of id
-            int idx = body.indexOf("\"id\"");
-            int start = body.indexOf('"', idx + 4);
-            int end = body.indexOf('"', start + 1);
-            return body.substring(start + 1, end);
-        } finally {
-            resp.close();
-        }
+        String body = http.execute(signed(post), response -> EntityUtils.toString(response.getEntity()));
+        // naive extraction of id
+        int idx = body.indexOf("\"id\"");
+        int start = body.indexOf('"', idx + 4);
+        int end = body.indexOf('"', start + 1);
+        return body.substring(start + 1, end);
     }
 
     private static void uploadFile(CloseableHttpClient http, String url, String name, byte[] bytes) throws IOException {
@@ -105,33 +95,33 @@ public class ServerIT {
                 .addBinaryBody("file", bytes, ContentType.DEFAULT_BINARY, name)
                 .build();
         post.setEntity(entity);
-        var resp = http.execute(post);
-        EntityUtils.consumeQuietly(resp.getEntity());
-        resp.close();
+        http.execute(signed(post), response -> {
+            EntityUtils.consume(response.getEntity());
+            return null;
+        });
     }
 
     private static void putRaw(CloseableHttpClient http, String url, byte[] bytes) throws IOException {
         var put = new org.apache.hc.client5.http.classic.methods.HttpPut(url);
         put.setEntity(new org.apache.hc.core5.http.io.entity.ByteArrayEntity(bytes, org.apache.hc.core5.http.ContentType.APPLICATION_OCTET_STREAM));
-        var resp = http.execute(put);
-        EntityUtils.consumeQuietly(resp.getEntity());
-        resp.close();
+        http.execute(signed(put), response -> {
+            EntityUtils.consume(response.getEntity());
+            return null;
+        });
     }
 
     private static String get(CloseableHttpClient http, String url) throws IOException {
-        var resp = http.execute(new HttpGet(url));
-        try {
-            try {
-                return EntityUtils.toString(resp.getEntity(), StandardCharsets.UTF_8);
-            } catch (org.apache.hc.core5.http.ParseException e) {
-                throw new IOException(e);
-            }
-        } finally {
-            resp.close();
-        }
+        return http.execute(signed(new HttpGet(url)), response -> EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8));
     }
 
     private static String url(String path) { return "http://localhost:" + port + path; }
+
+    /** As the proxy and the app's own pages send it: who, and that it comes from the app. */
+    private static <T extends org.apache.hc.core5.http.HttpRequest> T signed(T request) {
+        request.setHeader("X-Forwarded-User", "it");
+        request.setHeader("X-Requested-By", "camunda-eval");
+        return request;
+    }
 
     private static void cleanDirectory(Path root) throws Exception {
         if (Files.notExists(root)) return;

@@ -4,35 +4,43 @@ import limitium.art.camunda.backend.git.WorkspaceResolver;
 import limitium.art.camunda.backend.service.VersionedFiles;
 import limitium.art.camunda.evaluator.testspec.TestSpecReader;
 import limitium.art.camunda.evaluator.testspec.TestSpecWriter;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
-import java.util.stream.Collectors;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
+/** A table's test spec: read with its version, and saved over the version the caller saw. */
 @RestController
 @RequestMapping("/api/yaml")
 public class YamlController {
 
     /** The flat directories, used only when the git layer is off. */
-    @Autowired
-    private Path yamlDir;
+    private final Path yamlDir;
+    private final Path dmnDir;
+    private final WorkspaceResolver workspaces;
+    private final VersionedFiles files;
 
-    @Autowired
-    private Path dmnDir;
-
-    @Autowired
-    private WorkspaceResolver workspaces;
-
-    @Autowired
-    private VersionedFiles files;
+    public YamlController(@Qualifier("yamlDir") Path yamlDir, @Qualifier("dmnDir") Path dmnDir,
+                          WorkspaceResolver workspaces, VersionedFiles files) {
+        this.yamlDir = yamlDir;
+        this.dmnDir = dmnDir;
+        this.workspaces = workspaces;
+        this.files = files;
+    }
 
     private Path yaml(String ws) {
         return workspaces.yamlDir(ws, yamlDir);
@@ -42,41 +50,19 @@ public class YamlController {
         return workspaces.dmnDir(ws, dmnDir);
     }
 
-    @GetMapping
-    public ResponseEntity<List<Map<String, Object>>> listYamlFiles(
-            @RequestParam(value = "ws", required = false) String ws) {
-        Path dir = yaml(ws);
-        if (Files.notExists(dir)) {
-            return ResponseEntity.ok(new ArrayList<>());
-        }
-        try (var stream = Files.list(dir)) {
-            var list = stream
-                    .filter(p -> p.toString().endsWith(".yaml"))
-                    .map(this::fileInfo)
-                    .collect(Collectors.toList());
-            return ResponseEntity.ok(list);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-        }
-    }
-
     /** Returns the content with its ETag, which a later save must present as If-Match. */
     @GetMapping("/{name}")
     public ResponseEntity<byte[]> getYamlFile(@PathVariable String name,
-                                              @RequestParam(value = "ws", required = false) String ws) {
+                                              @RequestParam(value = "ws", required = false) String ws) throws IOException {
         Path file = workspaces.file(yaml(ws), name);
         if (Files.notExists(file)) {
             return ResponseEntity.notFound().build();
         }
-        try {
-            byte[] content = Files.readAllBytes(file);
-            return ResponseEntity.ok()
-                    .contentType(MediaType.TEXT_PLAIN)
-                    .eTag(VersionedFiles.etag(content))
-                    .body(content);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-        }
+        byte[] content = Files.readAllBytes(file);
+        return ResponseEntity.ok()
+                .contentType(MediaType.TEXT_PLAIN)
+                .eTag(VersionedFiles.etag(content))
+                .body(content);
     }
 
     /**
@@ -95,42 +81,35 @@ public class YamlController {
             @PathVariable String name,
             @RequestParam(value = "ws", required = false) String ws,
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
-            @RequestBody String content) {
+            @RequestBody String content) throws IOException {
 
         Path dst = workspaces.file(yaml(ws), name);
         if (!dst.toString().endsWith(".yaml")) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "Only .yaml supported"));
+            throw ApiException.badRequest("Only .yaml supported");
         }
 
         String fileName = dst.getFileName().toString();
         String base = fileName.substring(0, fileName.length() - 5);
         Path dmn = workspaces.file(dmn(ws), base + ".dmn");
         if (Files.notExists(dmn)) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Collections.singletonMap("error", "Paired DMN not found: " + dmn.getFileName()));
+            throw ApiException.notFound("Paired DMN not found: " + dmn.getFileName());
         }
         if (Files.notExists(dst)) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Collections.singletonMap("error", "YAML not initialized. Create DMN first."));
+            throw ApiException.notFound("YAML not initialized. Create DMN first.");
         }
         if (content == null || content.isEmpty()) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "Body required"));
+            throw ApiException.badRequest("Body required");
         }
 
         String stored = canonical(content);
-        try {
-            VersionedFiles.WriteResult result = files.write(
-                    dst, stored.getBytes(StandardCharsets.UTF_8), ifMatch, workspaces.requirePrecondition());
-            Map<String, Object> body = new LinkedHashMap<>(result.body);
-            if (result.ok()) {
-                body.put("content", stored);
-                body.put("canonicalized", !stored.equals(content));
-            }
-            return ResponseEntity.status(result.status).eTag(result.etag).body(body);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Collections.singletonMap("error", "Failed to update file"));
+        VersionedFiles.WriteResult result = files.write(
+                dst, stored.getBytes(StandardCharsets.UTF_8), ifMatch, workspaces.requirePrecondition());
+        Map<String, Object> body = new LinkedHashMap<>(result.body);
+        if (result.ok()) {
+            body.put("content", stored);
+            body.put("canonicalized", !stored.equals(content));
         }
+        return ResponseEntity.status(result.status).eTag(result.etag).body(body);
     }
 
     private static String canonical(String content) {
@@ -138,18 +117,6 @@ public class YamlController {
             return TestSpecWriter.write(TestSpecReader.read(content));
         } catch (RuntimeException e) {
             return content;
-        }
-    }
-
-    private Map<String, Object> fileInfo(Path p) {
-        try {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("name", p.getFileName().toString());
-            m.put("size", Files.size(p));
-            m.put("modified", Files.getLastModifiedTime(p).toInstant().toString());
-            return m;
-        } catch (IOException e) {
-            return Collections.singletonMap("name", p.getFileName().toString());
         }
     }
 }

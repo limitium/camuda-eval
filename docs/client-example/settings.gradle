@@ -1,0 +1,5 @@
+// A build of its own: the client example is not part of camunda-eval's build. It takes the evaluator
+// library from this repository's build (in an application: from the artifact repository it is
+// published to).
+rootProject.name = 'rules-client-example'
+includeBuild('../..')

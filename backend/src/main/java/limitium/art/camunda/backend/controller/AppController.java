@@ -1,11 +1,13 @@
 package limitium.art.camunda.backend.controller;
 
-import jakarta.servlet.http.HttpServletRequest;
 import limitium.art.camunda.backend.assistant.AssistantProperties;
-import limitium.art.camunda.backend.config.AuthProperties;
 import limitium.art.camunda.backend.config.GitProperties;
-import org.springframework.beans.factory.annotation.Value;
+import limitium.art.camunda.backend.config.IdentityFilter;
+import limitium.art.camunda.backend.config.Role;
+import limitium.art.camunda.backend.deploy.DeployProperties;
+import limitium.art.camunda.backend.deploy.DeployService;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -22,37 +24,30 @@ import java.util.Map;
 public class AppController {
 
     private final GitProperties git;
-    private final AuthProperties auth;
     private final AssistantProperties assistant;
+    private final DeployProperties deploy;
+    private final DeployService deploys;
+    private final Role role;
 
-    @Value("${dmn.role:author}")
-    private String role;
-
-    @Value("${dmn.deploy.env:dev}")
-    private String env;
-
-    @Value("${dmn.deploy.allow-draft-publish:false}")
-    private boolean allowDraftPublish;
-
-    public AppController(GitProperties git, AuthProperties auth, AssistantProperties assistant) {
+    public AppController(GitProperties git, AssistantProperties assistant, DeployProperties deploy,
+                         DeployService deploys, Role role) {
         this.git = git;
-        this.auth = auth;
         this.assistant = assistant;
+        this.deploy = deploy;
+        this.deploys = deploys;
+        this.role = role;
     }
 
     @GetMapping
-    public Map<String, Object> describe(HttpServletRequest request) {
-        String user = request.getHeader(auth.getUserHeader());
-        if ((user == null || user.isBlank()) && auth.isAllowAnonymous()) {
-            user = auth.getAnonymousUser();
-        }
+    public Map<String, Object> describe(@RequestAttribute(IdentityFilter.USER) String user) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("user", user == null || user.isBlank() ? null : user.trim());
-        body.put("env", env);
-        body.put("role", role);
+        body.put("user", user);
+        body.put("env", deploy.getEnv());
+        body.put("role", role.value());
         body.put("gitEnabled", git.isEnabled());
         body.put("mainBranch", git.getMainBranch());
-        body.put("allowDraftPublish", allowDraftPublish);
+        // What this instance actually allows, not what is configured: a deployer never publishes drafts.
+        body.put("allowDraftPublish", deploys.draftsAllowed());
         body.put("assistant", assistant.isEnabled());
         return body;
     }

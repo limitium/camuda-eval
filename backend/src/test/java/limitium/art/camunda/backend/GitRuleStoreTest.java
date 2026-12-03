@@ -217,7 +217,8 @@ class GitRuleStoreTest {
         assertEquals(2, copied);
 
         assertTrue(Files.exists(legacyDmn.resolve("old.dmn")), "the original must still be there");
-        assertTrue(Files.exists(store.mainCheckout().resolve("dmn/old.dmn")));
+        assertEquals("<definitions/>", new String(store.readAt("refs/heads/main", "dmn/old.dmn")), "imported into main itself");
+        assertEquals("tests: []\n", new String(store.readAt("refs/heads/main", "yaml/old.yaml")));
         assertEquals(0, store.importLegacy(legacyDmn, legacyYaml), "importing twice must be a no-op");
     }
 }

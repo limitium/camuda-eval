@@ -1,0 +1,172 @@
+{{- include "camunda-eval.validate" . -}}
+{{- $base := include "camunda-eval.basePath" . -}}
+{{- $secret := include "camunda-eval.secretName" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "camunda-eval.fullname" . }}
+  labels:
+    {{- include "camunda-eval.labels" . | nindent 4 }}
+spec:
+  # One instance per tier, always: it keeps the work spaces' checkouts on its volume and runs the git
+  # sync timer, so a second replica would be a second writer. Recreate frees the volume first.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "camunda-eval.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "camunda-eval.labels" . | nindent 8 }}
+      {{- if or .Values.secret.values .Values.podAnnotations }}
+      annotations:
+        {{- if .Values.secret.values }}
+        # A change to the chart-made secret restarts the pod; a change to an existing one does not.
+        checksum/secret: {{ toJson .Values.secret.values | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      # The service never calls the Kubernetes API; and service links would put variables such as
+      # DMN_PORT in its environment, which Spring would read as settings.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The image's own user (rules, uid 10001); fsGroup gives it the volume.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: camunda-eval
+          image: {{ include "camunda-eval.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 7070
+          env:
+            - name: RULES_ENV
+              value: {{ .Values.tier | quote }}
+            - name: RULES_ROLE
+              value: {{ .Values.role | quote }}
+            {{- if kindIs "bool" .Values.allowDraft }}
+            - name: RULES_ALLOW_DRAFT
+              value: {{ .Values.allowDraft | quote }}
+            {{- end }}
+            {{- with .Values.kafka.bootstrap }}
+            - name: KAFKA_BOOTSTRAP
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.kafka.apps }}
+            - name: RULES_APPS
+              value: {{ include "camunda-eval.apps" . | quote }}
+            {{- end }}
+            {{- with .Values.kafka.topicTemplate }}
+            - name: RULES_TOPIC_TEMPLATE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.remoteUrl }}
+            - name: GIT_REMOTE_URL
+              value: {{ . | quote }}
+            - name: GIT_SYNC_SECONDS
+              value: {{ $.Values.git.syncSeconds | quote }}
+            {{- end }}
+            {{- with .Values.assistant.url }}
+            - name: ASSISTANT_URL
+              value: {{ . | quote }}
+            - name: ASSISTANT_MODEL
+              value: {{ $.Values.assistant.model | quote }}
+            {{- end }}
+            - name: DMN_AUTH_USERHEADER
+              value: {{ .Values.auth.userHeader | quote }}
+            {{- with .Values.auth.anonymousUser }}
+            - name: RULES_USER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $base }}
+            - name: BASE_URL
+              value: {{ trimPrefix "/" $base | quote }}
+            {{- end }}
+            - name: JAVA_OPTS
+              value: {{ .Values.javaOpts | quote }}
+            # The root file system is read-only: git's per-user files go to the scratch volume.
+            - name: XDG_CONFIG_HOME
+              value: /tmp/.config
+            - name: MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED
+              value: "true"
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if $secret }}
+          envFrom:
+            - secretRef:
+                name: {{ $secret | quote }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          # Starting can take a while: the service clones the rules repository before it answers.
+          startupProbe:
+            httpGet:
+              path: {{ printf "%s/actuator/health/liveness" $base | quote }}
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: {{ printf "%s/actuator/health/liveness" $base | quote }}
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ printf "%s/actuator/health/readiness" $base | quote }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "camunda-eval.fullname" .)) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

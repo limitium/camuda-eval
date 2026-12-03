@@ -1,0 +1,28 @@
+// An application that runs the rules camunda-eval deploys, as docs/consuming-rules.md describes.
+// Not part of camunda-eval's build; Java 8, like the applications it stands for.
+//
+//   ./gradlew -p docs/client-example run        the demo's dev brokers, emea-street's topic
+//   ./gradlew -p docs/client-example run --args='localhost:29092 dmn-emea-street-prod prod'
+plugins {
+    id 'application'
+}
+
+repositories {
+    mavenCentral()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 8
+}
+
+dependencies {
+    // camunda-eval's evaluator: the engine its tests run on, FEEL only, safe to share between threads
+    implementation 'limitium.art.camunda:evaluator:1.0-SNAPSHOT'
+    implementation 'org.apache.kafka:kafka-clients:3.6.1'          // 3.x: the last line that runs on Java 8
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.17.1'
+    runtimeOnly 'org.slf4j:slf4j-simple:1.7.36'
+}
+
+application {
+    mainClass = 'example.Main'
+}

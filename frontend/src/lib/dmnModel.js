@@ -83,6 +83,8 @@ export class DmnDocument {
   /**
    * Gives every repeated id a fresh one. Ids must be unique in a file, and a file edited before new
    * tables got unique ids may repeat them; decisions keep theirs, since other places refer to them.
+   * Done once, when a file is opened for editing (and the change then shows as one); returns how many
+   * ids it changed. Everything added later gets an id of its own.
    */
   ensureUniqueIds() {
     const seen = new Set();
@@ -103,8 +105,8 @@ export class DmnDocument {
     return changed;
   }
 
+  /** The document as XML. Reading it changes nothing. */
   serialize() {
-    this.ensureUniqueIds();
     let xml = new XMLSerializer().serializeToString(this.doc);
     if (!xml.startsWith('<?xml')) xml = `<?xml version="1.0" encoding="UTF-8"?>\n${xml}`;
     return xml;

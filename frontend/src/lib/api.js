@@ -3,7 +3,8 @@ import { activity, requestEnded, requestStarted } from './progress';
 
 // Injected by the backend at runtime when the app is served under a path prefix.
 const BASE_URL = (window.BASE_URL || '/').replace(/\/+/g, '/');
-const http = axios.create({ baseURL: BASE_URL });
+// Marks every request as the app's own: the server refuses a changing request without it (CSRF).
+const http = axios.create({ baseURL: BASE_URL, headers: { 'X-Requested-By': 'camunda-eval' } });
 // Every request shows: the top bar, the button that started it busy, a modal when it changes something.
 http.interceptors.request.use(requestStarted);
 http.interceptors.response.use(
@@ -51,9 +52,6 @@ export const api = {
   /** Every commit of main, the release branches and the work spaces, newest first, each on its branch's lane. */
   async history(days = 0) {
     return (await call(http.get('/api/workspaces/history', { params: days ? { days } : {} }))).data;
-  },
-  async baselines() {
-    return (await call(http.get('/api/workspaces/baselines'))).data;
   },
   async createSpace(name, baseline, on = null) {
     return (await call(http.post('/api/workspaces', { name, baseline, on }))).data;
@@ -130,12 +128,9 @@ export const api = {
     await call(http.post('/api/dmn', form, { params: wsParams(ws, { name: `${file}.dmn` }) }));
   },
   /** Removes a file only if it is still the version the caller saw (the server refuses otherwise). */
-  async deleteFile(ws, file, etag = undefined) {
-    const version = etag === undefined ? (await this.readDmn(ws, file)).etag : etag;
-    await call(http.delete(`/api/dmn/${enc(file)}.dmn`, {
-      params: wsParams(ws),
-      headers: version ? { 'If-Match': version } : {}
-    }));
+  async deleteFile(ws, file, etag) {
+    if (!etag) throw new ApiError(0, `the version of ${file} that was seen is not known`);
+    await call(http.delete(`/api/dmn/${enc(file)}.dmn`, { params: wsParams(ws), headers: { 'If-Match': etag } }));
   },
   async testHints(ws, file) {
     try {

@@ -73,12 +73,10 @@ instead of lines. That is the mechanism nothing else offers:
   modify; column deleted while in use; column added twice; column type; hit policy; decision delete vs
   modify; test expectation; test delete vs modify; test added twice. Three tiers: ignored (layout, ids,
   formatting), cosmetic (names, labels, descriptions — bulk-resolvable), semantic.
-- Existing: a visual DMN modeller (dmn-js) and a text editor (Monaco) are part of the app today.
-- Built backend: working spaces (list, create, delete, commit), content scoped to a working
-  space with version checks, semantic diff and three-way merge preview, test hints and test problems.
-- Designed, not yet built: release branches and tags, the merge chain, deploy/publish/restore,
-  and the shipped-state read-back.
-- UI library: **free to replace** — no commitment to ant-design-vue.
+- Built: work spaces, tables edited in the app's own grid (no dmn-js, no Monaco), version checks on
+  every save, semantic diff and three-way merge, test hints, release branches and tags, the landing
+  chain, deploy / publish a draft / put back, and what runs read back from the topics.
+- UI: Vue 3 and Tailwind; no component library.
 
 ## Brand Commitments
 

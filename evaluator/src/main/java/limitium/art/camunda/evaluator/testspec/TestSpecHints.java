@@ -42,11 +42,6 @@ public final class TestSpecHints {
         public final Map<String, String> chainOutputs;
 
         DecisionHint(String decision, String name, List<String> suppliedVariables,
-                     List<String> outputs, List<String> requires) {
-            this(decision, name, suppliedVariables, outputs, requires, new LinkedHashMap<String, String>());
-        }
-
-        DecisionHint(String decision, String name, List<String> suppliedVariables,
                      List<String> outputs, List<String> requires, Map<String, String> chainOutputs) {
             this.decision = decision;
             this.name = name;
@@ -63,7 +58,11 @@ public final class TestSpecHints {
     }
 
     public static List<DecisionHint> of(String dmnXml) {
-        Map<String, DecisionTableReader.Table> tables = DecisionTableReader.read(dmnXml);
+        return of(DecisionTableReader.read(dmnXml));
+    }
+
+    /** The same, from tables already read, so a caller needing both reads the file once. */
+    static List<DecisionHint> of(Map<String, DecisionTableReader.Table> tables) {
         List<DecisionHint> hints = new ArrayList<DecisionHint>();
         for (DecisionTableReader.Table table : tables.values()) {
             Set<String> supplied = new LinkedHashSet<String>();
@@ -144,9 +143,5 @@ public final class TestSpecHints {
                     new ArrayList<TestCase>()));
         }
         return new TestSpec(blocks);
-    }
-
-    static Map<String, Object> unused() {
-        return new LinkedHashMap<String, Object>();
     }
 }

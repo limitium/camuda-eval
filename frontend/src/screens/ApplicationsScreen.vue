@@ -29,13 +29,13 @@ dmn.deploy.applications.emea-street.files=pricing,fees</pre>
           <template v-if="!d.ok"><span class="state state-needs">problem</span><span class="meta">topic cannot be read</span></template>
           <template v-else-if="!d.version"><span class="state state-quiet">nothing deployed</span></template>
           <template v-else-if="d.version.release">
-            <LineBullet v-if="lineOf(d.version)" :line="lineOf(d.version)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(d.version), app.info.mainBranch)" />
+            <LineBullet v-if="lineOf(d.version)" :line="lineOf(d.version)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(d.version)" />
             <span class="tag">{{ d.version.release }}</span>
             <span class="state" :class="health(d) === 'ok' ? 'state-clean' : 'state-needs'">{{ health(d) === 'ok' ? 'running' : 'problem' }}</span>
           </template>
           <template v-else>
-            <LineBullet v-if="lineOf(d.version)" :line="lineOf(d.version)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(d.version), app.info.mainBranch)" />
-            <span class="font-semibold">{{ branchName(d.version.workspace, app.info.mainBranch) }}</span>
+            <LineBullet v-if="lineOf(d.version)" :line="lineOf(d.version)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(d.version)" />
+            <span class="font-semibold">{{ d.version.workspace }}</span>
             <span class="state" :class="health(d) === 'ok' ? 'state-live' : 'state-needs'">{{ health(d) === 'ok' ? 'draft live' : 'problem' }}</span>
           </template>
         </span>
@@ -58,7 +58,8 @@ import SyncLine from '../components/SyncLine.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { useAssistant } from '../lib/assistant';
-import { app, branchName, lineName, whenText } from '../store';
+import { lineOfDeployed } from '../lib/routes';
+import { app, whenText } from '../store';
 
 /* The home: every application this instance controls, and what it runs now. */
 const router = useRouter();
@@ -76,16 +77,10 @@ const health = (d) => (!d.ok ? 'down' : d.problems?.length || !d.inStep ? 'warn'
 const healthText = (d) => (!d.ok ? d.error : d.problems?.length ? d.problems.join('; ') : d.inStep ? 'in step' : 'its files run different commits — redeploy');
 
 // The branch what runs belongs to: release/M.m for a tag vM.m.p; a draft, the branch it merges into.
-function lineOf(v) {
-  if (!v) return null;
-  if (v.line) return v.line;
-  const tag = /^v(\d+)\.(\d+)/.exec(v.release || v.baseline || '');
-  if (tag && (v.release || /^hotfix\//.test(v.workspace || ''))) return `release/${tag[1]}.${tag[2]}`;
-  if (/^release\/|^main$/.test(v.baseline || '') || v.baseline === app.info.mainBranch) return v.baseline;
-  return v.workspace ? app.info.mainBranch : null;
-}
+const lineOf = (v) => lineOfDeployed(v, app.info.mainBranch);
 
 async function load() {
+  error.value = null;
   try {
     apps.value = (await api.applications()).applications;
   } catch (e) {

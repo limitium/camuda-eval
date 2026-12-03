@@ -1,256 +1,272 @@
 package limitium.art.camunda.backend.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import limitium.art.camunda.backend.model.*;
+import limitium.art.camunda.backend.model.TestResult;
+import limitium.art.camunda.backend.model.TestStatistics;
 import limitium.art.camunda.backend.service.TestExecutionService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.io.InputStreamResource;
-import org.springframework.core.io.Resource;
-import org.springframework.http.HttpStatus;
+import limitium.art.camunda.backend.service.VersionedFiles;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
+/**
+ * Test runs of a table's content as it is on screen, saved or not: started here, then polled for
+ * their status, which says per case what passed. Each run keeps its own folder under the data root —
+ * the content it ran, its log and its status — and only the newest {@code dmn.runs.keep} are kept.
+ */
 @RestController
 @RequestMapping("/api/runs")
 public class RunsController {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Logger log = LoggerFactory.getLogger(RunsController.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
 
-    @Autowired
-    private ExecutorService executorService;
+    /** A table's name: it becomes a folder and two file names, so nothing that could leave the runs folder. */
+    private static final Pattern FILE_NAME = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$");
+    private static final Pattern RUN_ID = Pattern.compile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
+    private static final String STATUS = "status.json";
 
-    @Autowired
-    private TestExecutionService testExecutionService;
+    private final ExecutorService executorService;
+    private final TestExecutionService testExecutionService;
+    /** Under the mounted data root, not /tmp, so a run's status survives a restart. */
+    private final Path runsDir;
+    private final int keep;
+    private final ReentrantLock pruning = new ReentrantLock();
 
-    /**
-     * Runs live under the mounted data root, not /tmp, so history survives a restart and a run's
-     * DMN snapshot stays available as a diff source.
-     */
-    @Autowired
-    private Path runsDir;
+    public RunsController(ExecutorService executorService, TestExecutionService testExecutionService,
+                          @Qualifier("runsDir") Path runsDir, @Value("${dmn.runs.keep:200}") int keep) {
+        this.executorService = executorService;
+        this.testExecutionService = testExecutionService;
+        this.runsDir = runsDir.toAbsolutePath().normalize();
+        this.keep = Math.max(1, keep);
+    }
 
     @PostMapping
-    public ResponseEntity<Map<String, Object>> createRun(
-            @RequestParam("fileName") String fileName,
-            @RequestParam("dmnContent") MultipartFile dmnContent,
-            @RequestParam("yamlContent") MultipartFile yamlContent) {
-
-        if (fileName == null) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "fileName is required"));
+    public Map<String, Object> createRun(@RequestParam("fileName") String fileName,
+                                         @RequestParam("dmnContent") MultipartFile dmnContent,
+                                         @RequestParam("yamlContent") MultipartFile yamlContent) throws IOException {
+        if (fileName == null || !FILE_NAME.matcher(fileName).matches()) {
+            throw ApiException.badRequest("fileName must be a table's name: letters, digits, '.', '_' or '-', starting with a letter or digit");
         }
-        if (dmnContent == null || yamlContent == null) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "dmnContent and yamlContent are required"));
-        }
-
         String runId = UUID.randomUUID().toString();
-        Path runDir = runsDir.resolve(fileName).resolve(runId);
+        Path runDir = runsDir.resolve(fileName).resolve(runId).normalize();
+        if (!runDir.startsWith(runsDir) || !runDir.getParent().getParent().equals(runsDir)) {
+            throw ApiException.badRequest("fileName must be a table's name");
+        }
+
+        String dmnXml = new String(dmnContent.getBytes(), StandardCharsets.UTF_8);
+        String yamlText = new String(yamlContent.getBytes(), StandardCharsets.UTF_8);
+        Files.createDirectories(runDir);
+        Files.writeString(runDir.resolve(fileName + ".dmn"), dmnXml);
+        Files.writeString(runDir.resolve(fileName + ".yaml"), yamlText);
+        Path statusFile = runDir.resolve(STATUS);
+        Path logFile = runDir.resolve("log.txt");
+        Files.writeString(logFile, "Test execution starting...\n");
+
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("id", runId);
+        status.put("fileName", fileName);
+        status.put("startedAt", Instant.now().toString());
+        status.put("state", "running");
+        // Content hashes let a release prove that a passing run matches the content being tagged.
+        status.put("dmnSha256", sha256(dmnXml));
+        status.put("yamlSha256", sha256(yamlText));
+        // Written before the run is handed over, so a poll finds it from the first moment; the run
+        // itself writes every later state, so this write never lands after its result.
+        writeJson(statusFile, status);
+        Map<String, Object> started = new LinkedHashMap<>(status);
 
         try {
-            Files.createDirectories(runDir);
-
-            String dmnXml = new String(dmnContent.getBytes(), StandardCharsets.UTF_8);
-            String yamlText = new String(yamlContent.getBytes(), StandardCharsets.UTF_8);
-
-            Path dmnPath = runDir.resolve(fileName + ".dmn");
-            Path yamlPath = runDir.resolve(fileName + ".yaml");
-            Files.writeString(dmnPath, dmnXml);
-            Files.writeString(yamlPath, yamlText);
-
-            Path statusFile = runDir.resolve("status.json");
-            Path logFile = runDir.resolve("log.txt");
-            Path resultFile = runDir.resolve("result.txt");
-
-            Files.writeString(logFile, "Test execution starting...\n");
-
-            Map<String, Object> status = new LinkedHashMap<>();
-            status.put("id", runId);
-            status.put("fileName", fileName);
-            status.put("startedAt", Instant.now().toString());
-            status.put("state", "running");
-            // Content hashes let a release prove that a passing run matches the content being tagged.
-            status.put("dmnSha256", sha256(dmnXml));
-            status.put("yamlSha256", sha256(yamlText));
+            executorService.submit(() -> run(status, dmnXml, yamlText, statusFile, logFile));
+        } catch (RejectedExecutionException e) {
+            // Never left "running": the run will not happen, and its status says so.
+            status.put("state", "failed");
+            status.put("result", "failed");
+            status.put("error", "too many test runs are waiting");
+            status.put("coverage", emptyCoverage());
             writeJson(statusFile, status);
-
-            // The response gets its own copy: the run below keeps changing `status` on another thread.
-            Map<String, Object> started = new LinkedHashMap<>(status);
-            executorService.submit(() -> {
-                Consumer<String> log = line -> appendLine(logFile, line);
-                try {
-                    log.accept("Loading DMN and YAML files...");
-
-                    TestStatistics stats = testExecutionService.runYamlTests(dmnXml, yamlText, log);
-
-                    StringBuilder summary = new StringBuilder("\nTest execution completed.\nResults:\n");
-                    for (TestResult result : stats.results) {
-                        summary.append(result.passed ? "OK: " : "FAIL: ").append(result.testName);
-                        if (!result.passed) {
-                            summary.append(" -> ").append(result.errorMessage);
-                        }
-                        summary.append('\n');
-                    }
-                    Files.writeString(logFile, summary.toString(), StandardOpenOption.APPEND);
-
-                    Files.writeString(resultFile, renderResult(runId, fileName, status, stats, logFile));
-
-                    status.put("state", "finished");
-                    status.put("finishedAt", Instant.now().toString());
-                    status.put("result", stats.failedTests > 0 ? "failed" : "passed");
-                    status.put("coverage", coverageSummary(stats));
-                    // Structured per case, so the editor can mark the failing row rather than
-                    // asking someone to read a log.
-                    List<Map<String, Object>> cases = new ArrayList<>();
-                    for (TestResult result : stats.results) {
-                        Map<String, Object> one = new LinkedHashMap<>();
-                        one.put("name", result.testName);
-                        one.put("passed", result.passed);
-                        one.put("error", result.passed ? null : result.errorMessage);
-                        cases.add(one);
-                    }
-                    status.put("tests", cases);
-                } catch (Exception e) {
-                    String detailed = TestExecutionService.formatExceptionWithCauses(e);
-                    try {
-                        Files.writeString(logFile, "Test execution failed: " + detailed + "\n", StandardOpenOption.APPEND);
-                        Files.writeString(resultFile, "ERROR: " + detailed + "\n");
-                    } catch (IOException ignored) {
-                        // nothing useful to do if the log itself cannot be written
-                    }
-                    status.put("state", "failed");
-                    status.put("error", detailed);
-                    status.put("result", "failed");
-                    status.put("coverage", emptyCoverage());
-                } finally {
-                    writeJson(statusFile, status);
-                }
-            });
-
-            return ResponseEntity.ok(started);
-        } catch (java.util.concurrent.RejectedExecutionException e) {
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Collections.singletonMap("error", "too many test runs are waiting; try again in a moment"));
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Collections.singletonMap("error", "Failed to create run: " + e.getMessage()));
+            throw new ApiException("BUSY", "too many test runs are waiting; try again in a moment");
         }
+        prune();
+        return started;
     }
 
     @GetMapping("/{id}/status")
-    public ResponseEntity<Resource> getRunStatus(@PathVariable String id) {
-        return serve(findRunFile(id, "status.json"), MediaType.APPLICATION_JSON);
-    }
-
-    @GetMapping("/{id}/log")
-    public ResponseEntity<Resource> getRunLog(@PathVariable String id) {
-        return serve(findRunFile(id, "log.txt"), MediaType.TEXT_PLAIN);
-    }
-
-    @GetMapping("/{id}/result")
-    public ResponseEntity<Resource> getRunResult(@PathVariable String id) {
-        return serve(findRunFile(id, "result.txt"), MediaType.TEXT_PLAIN);
-    }
-
-    @GetMapping("/{id}/dmn")
-    public ResponseEntity<Resource> getRunDmn(@PathVariable String id) {
-        return serve(findRunFileBySuffix(id, ".dmn"), MediaType.parseMediaType("application/xml"));
-    }
-
-    @GetMapping("/{id}/yaml")
-    public ResponseEntity<Resource> getRunYaml(@PathVariable String id) {
-        return serve(findRunFileBySuffix(id, ".yaml"), MediaType.TEXT_PLAIN);
-    }
-
-    @GetMapping("/file/{fileName}")
-    public ResponseEntity<List<Map<String, Object>>> listRunsForFile(@PathVariable String fileName) {
-        Path fileDir = runsDir.resolve(fileName);
-        if (Files.notExists(fileDir)) {
-            return ResponseEntity.ok(new ArrayList<>());
+    public ResponseEntity<byte[]> getRunStatus(@PathVariable String id) throws IOException {
+        Path status = RUN_ID.matcher(id).matches() ? findRunFile(id) : null;
+        if (status == null) {
+            throw new ApiException("NO_SUCH_RUN", "there is no test run " + id);
         }
-        try (var stream = Files.list(fileDir)) {
-            List<Map<String, Object>> runs = new ArrayList<>();
-            stream.filter(Files::isDirectory).forEach(runDir -> {
-                Path statusFile = runDir.resolve("status.json");
-                if (Files.exists(statusFile)) {
-                    try {
-                        runs.add(MAPPER.readValue(statusFile.toFile(), Map.class));
-                    } catch (Exception ignored) {
-                        // a half-written status file shouldn't hide the rest of the history
-                    }
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(Files.readAllBytes(status));
+    }
+
+    // --- the run ----------------------------------------------------------------------------
+
+    private void run(Map<String, Object> status, String dmnXml, String yamlText, Path statusFile, Path logFile) {
+        Consumer<String> progress = line -> appendLine(logFile, line);
+        try {
+            progress.accept("Loading DMN and YAML files...");
+            TestStatistics stats = testExecutionService.runYamlTests(dmnXml, yamlText, progress);
+
+            StringBuilder summary = new StringBuilder("\nTest execution completed.\nResults:\n");
+            for (TestResult result : stats.results) {
+                summary.append(result.passed ? "OK: " : "FAIL: ").append(result.testName);
+                if (!result.passed) {
+                    summary.append(" -> ").append(result.errorMessage);
                 }
-            });
-            runs.sort(Comparator.comparing(
-                    (Map<String, Object> r) -> String.valueOf(r.get("startedAt"))).reversed());
-            return ResponseEntity.ok(runs);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+                summary.append('\n');
+            }
+            Files.writeString(logFile, summary.toString(), StandardOpenOption.APPEND);
+
+            status.put("state", "finished");
+            status.put("finishedAt", Instant.now().toString());
+            status.put("result", stats.failedTests > 0 ? "failed" : "passed");
+            status.put("coverage", coverageSummary(stats));
+            // Structured per case, so the editor can mark the failing row rather than asking someone
+            // to read a log.
+            List<Map<String, Object>> cases = new ArrayList<>();
+            for (TestResult result : stats.results) {
+                Map<String, Object> one = new LinkedHashMap<>();
+                one.put("name", result.testName);
+                one.put("passed", result.passed);
+                one.put("error", result.passed ? null : result.errorMessage);
+                cases.add(one);
+            }
+            status.put("tests", cases);
+        } catch (Exception e) {
+            String detailed = TestExecutionService.formatExceptionWithCauses(e);
+            appendLine(logFile, "Test execution failed: " + detailed);
+            status.put("state", "failed");
+            status.put("error", detailed);
+            status.put("result", "failed");
+            status.put("coverage", emptyCoverage());
+        } finally {
+            try {
+                writeJson(statusFile, status);
+            } catch (UncheckedIOException e) {
+                log.warn("the status of test run {} could not be written: {}", status.get("id"), e.getMessage());
+            }
         }
     }
 
-    // --- run lookup -------------------------------------------------------------------------
+    // --- keeping the newest runs ------------------------------------------------------------
 
-    /** Run ids are unique, but they live under a per-file directory, so a lookup scans one level. */
-    private Path findRunDir(String runId) {
-        if (Files.notExists(runsDir)) return null;
-        try (var stream = Files.list(runsDir)) {
-            return stream.filter(Files::isDirectory)
-                    .map(fileDir -> fileDir.resolve(runId))
-                    .filter(Files::isDirectory)
-                    .findFirst()
-                    .orElse(null);
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    private Path findRunFile(String runId, String fileName) {
-        Path runDir = findRunDir(runId);
-        if (runDir == null) return null;
-        Path file = runDir.resolve(fileName);
-        return Files.exists(file) ? file : null;
-    }
-
-    private Path findRunFileBySuffix(String runId, String suffix) {
-        Path runDir = findRunDir(runId);
-        if (runDir == null) return null;
-        try (var stream = Files.list(runDir)) {
-            return stream.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().endsWith(suffix))
-                    .findFirst()
-                    .orElse(null);
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    private ResponseEntity<Resource> serve(Path file, MediaType contentType) {
-        if (file == null || Files.notExists(file)) {
-            return ResponseEntity.notFound().build();
+    /**
+     * Keeps the newest {@code keep} runs and removes the rest, oldest first. A run still running is
+     * never removed while it is young: a burst of queued runs must not lose its own folders.
+     */
+    void prune() {
+        if (!pruning.tryLock()) {
+            return; // another request is pruning right now
         }
         try {
-            return ResponseEntity.ok()
-                    .contentType(contentType)
-                    .body(new InputStreamResource(Files.newInputStream(file)));
+            List<Path> runs = new ArrayList<>();
+            try (Stream<Path> tables = Files.list(runsDir)) {
+                for (Path table : (Iterable<Path>) tables::iterator) {
+                    if (Files.isDirectory(table)) {
+                        try (Stream<Path> each = Files.list(table)) {
+                            each.filter(Files::isDirectory).forEach(runs::add);
+                        }
+                    }
+                }
+            }
+            if (runs.size() <= keep) {
+                return;
+            }
+            runs.sort(Comparator.comparing(RunsController::modified).reversed());
+            Instant stale = Instant.now().minusSeconds(24 * 3600);
+            for (Path run : runs.subList(keep, runs.size())) {
+                if (!running(run) || modified(run).toInstant().isBefore(stale)) {
+                    deleteTree(run);
+                }
+            }
         } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            log.warn("old test runs could not be removed: {}", e.getMessage());
+        } finally {
+            pruning.unlock();
         }
     }
 
-    // --- output rendering -------------------------------------------------------------------
+    private static FileTime modified(Path run) {
+        try {
+            return Files.getLastModifiedTime(run.resolve(STATUS));
+        } catch (IOException e) {
+            try {
+                return Files.getLastModifiedTime(run);
+            } catch (IOException gone) {
+                return FileTime.fromMillis(0);
+            }
+        }
+    }
 
-    private Map<String, Object> coverageSummary(TestStatistics stats) {
+    private static void deleteTree(Path root) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path p : (Iterable<Path>) walk.sorted(Comparator.reverseOrder())::iterator) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
+
+    private static boolean running(Path run) {
+        try {
+            return "running".equals(JSON.readTree(run.resolve(STATUS).toFile()).path("state").asText());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    // --- lookup -----------------------------------------------------------------------------
+
+    /** Run ids are unique, but they live under a per-table folder, so a lookup scans one level. */
+    private Path findRunFile(String runId) throws IOException {
+        if (Files.notExists(runsDir)) {
+            return null;
+        }
+        try (Stream<Path> tables = Files.list(runsDir)) {
+            return tables.filter(Files::isDirectory)
+                    .map(table -> table.resolve(runId).resolve(STATUS))
+                    .filter(Files::isRegularFile)
+                    .findFirst()
+                    .orElse(null);
+        }
+    }
+
+    // --- output -----------------------------------------------------------------------------
+
+    private static Map<String, Object> coverageSummary(TestStatistics stats) {
         Map<String, Object> coverage = new LinkedHashMap<>();
         coverage.put("totalTests", stats.totalTests);
         coverage.put("passedTests", stats.passedTests);
@@ -262,7 +278,7 @@ public class RunsController {
         return coverage;
     }
 
-    private Map<String, Object> emptyCoverage() {
+    private static Map<String, Object> emptyCoverage() {
         Map<String, Object> coverage = new LinkedHashMap<>();
         coverage.put("totalTests", 0);
         coverage.put("passedTests", 0);
@@ -274,79 +290,27 @@ public class RunsController {
         return coverage;
     }
 
-    private String renderResult(String runId, String fileName, Map<String, Object> status,
-                                TestStatistics stats, Path logFile) {
-        StringBuilder result = new StringBuilder();
-        result.append("runId: ").append(runId).append("\n");
-        result.append("fileName: ").append(fileName).append("\n");
-        result.append("startedAt: ").append(status.get("startedAt")).append("\n");
-        result.append("finishedAt: ").append(Instant.now()).append("\n");
-        result.append("status: ").append(stats.failedTests > 0 ? "failed" : "passed").append("\n");
-        result.append("testResults:\n");
-        result.append("  totalTests: ").append(stats.totalTests).append("\n");
-        result.append("  passedTests: ").append(stats.passedTests).append("\n");
-        result.append("  failedTests: ").append(stats.failedTests).append("\n");
-        result.append("  testCoveragePercent: ").append(stats.coveragePercent).append("\n");
-        result.append("  results:\n");
-        for (TestResult testResult : stats.results) {
-            result.append("    - testName: \"").append(testResult.testName).append("\"\n");
-            result.append("      status: ").append(testResult.passed ? "passed" : "failed").append("\n");
-            result.append("      executionTime: ").append(testResult.executionTimeMs).append("ms\n");
-            if (!testResult.passed && testResult.errorMessage != null) {
-                result.append("      error: \"").append(testResult.errorMessage).append("\"\n");
-            }
-        }
-        result.append("dmnCoverage:\n");
-        result.append("  totalRules: ").append(stats.coverageStats.totalRules).append("\n");
-        result.append("  coveredRules: ").append(stats.coverageStats.coveredRules).append("\n");
-        result.append("  coveragePercent: ").append(String.format("%.2f", stats.coverageStats.coveragePercent * 100)).append("\n");
-        result.append("  decisions:\n");
-        for (Map.Entry<String, DecisionCoverage> entry : stats.coverageStats.decisions.entrySet()) {
-            DecisionCoverage dc = entry.getValue();
-            result.append("    ").append(entry.getKey()).append(":\n");
-            result.append("      totalRules: ").append(dc.totalRules).append("\n");
-            result.append("      coveredRules: ").append(dc.coveredRules).append("\n");
-            result.append("      coverage: ").append(String.format("%.2f", dc.coverage * 100)).append("\n");
-            if (!dc.uncoveredRules.isEmpty()) {
-                result.append("      uncoveredRules:\n");
-                for (String ruleId : dc.uncoveredRules) {
-                    result.append("        - ").append(ruleId).append("\n");
-                }
-            }
-        }
-        result.append("log: |\n");
-        try {
-            for (String line : Files.readString(logFile).split("\n")) {
-                result.append("  ").append(line).append("\n");
-            }
-        } catch (IOException e) {
-            result.append("  Error reading log file\n");
-        }
-        return result.toString();
-    }
-
     // --- io helpers -------------------------------------------------------------------------
 
-    /** Appends one line. The previous implementation truncated on every write, so only the last line survived. */
-    private void appendLine(Path logFile, String line) {
+    /** Appends one line; progress logging must never break the run. */
+    private static void appendLine(Path logFile, String line) {
         try {
             Files.writeString(logFile, line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (IOException ignored) {
-            // progress logging must never break the run
+            // the run goes on without its log line
         }
     }
 
-    private void writeJson(Path file, Map<String, Object> data) {
+    /** Polled while the run writes it: swapped in whole, so a poll never reads half a status. */
+    private static void writeJson(Path file, Map<String, Object> data) {
         try {
-            // Polled while the run writes it: swapped in whole, so a poll never reads half a status.
-            limitium.art.camunda.backend.service.VersionedFiles.writeAtomically(file,
-                    MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(new LinkedHashMap<>(data)));
+            VersionedFiles.writeAtomically(file, JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(new LinkedHashMap<>(data)));
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 
-    private String sha256(String content) {
+    private static String sha256(String content) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder(digest.length * 2);
@@ -354,7 +318,7 @@ public class RunsController {
                 sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
             }
             return sb.toString();
-        } catch (Exception e) {
+        } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }

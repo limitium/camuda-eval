@@ -1,3 +1,18 @@
+/**
+ * A finished test run as a verdict: it passes only when every case passes and the run itself did not
+ * fail (a run that stops with an error can still report the cases it reached as passing).
+ */
+export function verdictOf(status) {
+  const tests = status?.tests || [];
+  return {
+    passed: status?.result === 'passed' && !status?.error,
+    failed: tests.filter((t) => !t.passed).length,
+    total: tests.length,
+    tests,
+    error: status?.error || null
+  };
+}
+
 /* A test failure in the engine's words, said as what to do about it. */
 export function plainFailure(error) {
   const text = String(error || '').split('\n')[0];

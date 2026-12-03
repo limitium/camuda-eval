@@ -172,7 +172,7 @@ public class ElementHistory {
 
     /** The history up to any commit: a sha, a version, a branch. Null when there is no such commit. */
     public Result at(String revision, Subject subject) throws IOException {
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
+        try (Git git = Git.wrap(store.repository())) {
             Repository repository = git.getRepository();
             ObjectId tip = repository.resolve(revision + "^{commit}");
             return tip == null ? null : walk(repository, tip, null, subject, cache);
@@ -778,19 +778,12 @@ public class ElementHistory {
     }
 
     private static int cases(String yaml) {
-        if (yaml == null || yaml.isBlank()) {
-            return 0;
-        }
-        try {
-            return limitium.art.camunda.evaluator.testspec.TestSpecReader.read(yaml).caseCount();
-        } catch (RuntimeException e) {
-            return 0;
-        }
+        return RuleFiles.cases(yaml);
     }
 
     private static String blankToNull(String s) {
         return s == null || s.isBlank() ? null : s;
     }
 
-    private static final String EMPTY_DMN = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><definitions xmlns=\"https://www.omg.org/spec/DMN/20191111/MODEL/\" id=\"empty\" name=\"empty\" namespace=\"empty\"/>";
+    private static final String EMPTY_DMN = RuleFiles.EMPTY_DMN;
 }

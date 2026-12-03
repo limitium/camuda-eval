@@ -1,0 +1,127 @@
+# camunda-eval: one instance of the rules service for one tier.
+# These are the defaults shared by every tier; helm/values/<env>.yaml holds what differs.
+# The settings become the environment variables docker/entrypoint.sh reads (named in brackets).
+
+image:
+  # Prefixed to repository when set, e.g. registry.example.internal/rules.
+  registry: ""
+  repository: camunda-eval
+  # Defaults to the chart's appVersion. Pin it per tier.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The tier this instance serves: dev, stg or prod. Required [RULES_ENV].
+tier: ""
+# author: work spaces, tables, tests, releases and deploys. deployer: deploys release tags only [RULES_ROLE].
+# A prod tier must be a deployer.
+role: author
+# Whether a work space's commit may be deployed here to try it. Unset: true on dev only [RULES_ALLOW_DRAFT].
+allowDraft: null
+
+kafka:
+  # This tier's brokers, host:port[,host:port]. Required when apps are listed [KAFKA_BOOTSTRAP].
+  bootstrap: ""
+  # The applications this instance deploys to [RULES_APPS]:
+  #   - name: emea-street       # the application
+  #     files: [fee, pricing]   # the rule files it reads
+  #     topic: ""               # blank: topicTemplate
+  # Topics must exist (compacted, one partition) before the first deploy; camunda-eval never creates one.
+  # Empty: nothing can be deployed from this instance; rules are still authored, tested and released.
+  apps: []
+  # The topic of an application that names none; {app} and {env} are filled in.
+  # Blank: dmn-{app}-{env} [RULES_TOPIC_TEMPLATE].
+  topicTemplate: ""
+  # Client properties (security.protocol, sasl.*) hold passwords: they go in the secret as
+  # KAFKA_PROPERTIES, one key=value per line.
+
+git:
+  # The remote every tier meets in (https://...) [GIT_REMOTE_URL]. Credentials go in the secret as
+  # GIT_USER and GIT_TOKEN. Blank: the rules repository lives on this instance's volume only (so
+  # persistence must stay on) and nothing made here reaches another tier. Set later, the remote
+  # receives what was made here.
+  remoteUrl: ""
+  # How often to exchange with the remote [GIT_SYNC_SECONDS].
+  syncSeconds: 15
+
+assistant:
+  # An OpenAI-compatible server running Qwen, e.g. http://qwen.ai.svc:8000/v1. Blank: no assistant
+  # panel [ASSISTANT_URL]. A bearer token goes in the secret as ASSISTANT_KEY.
+  url: ""
+  model: qwen2.5:7b
+
+auth:
+  # Who each request is comes from this header. The gateway (or the auth proxy in front of it) must set
+  # it from the signed-in user and drop any value a client sends; requests without it are refused (401).
+  userHeader: X-Forwarded-User
+  # Without a proxy: every request is this person. For a trial only; refused on a prod tier [RULES_USER].
+  anonymousUser: ""
+
+# The path the UI and API are served under, e.g. /camunda-eval. Blank: the root. The route matches it
+# and the health probes use it [BASE_URL].
+basePath: ""
+
+# JVM options [JAVA_OPTS]. The heap follows the container's memory limit.
+javaOpts: "-XX:MaxRAMPercentage=75"
+
+# Secret settings, given to the container as environment variables: GIT_USER, GIT_TOKEN,
+# KAFKA_PROPERTIES, ASSISTANT_KEY. Use one of the two:
+secret:
+  # The name of a Secret made outside the chart (vault, sealed secrets, CI). Recommended.
+  existingSecret: ""
+  # Or the values themselves; the chart makes the Secret. Keep them out of git (pass with -f or --set).
+  values: {}
+
+# More environment variables for the container. Any setting of application.properties can be given
+# this way (dmn.git.author-email is DMN_GIT_AUTHOREMAIL).
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 7070
+
+# A Gateway API HTTPRoute to the service.
+httpRoute:
+  enabled: false
+  # The gateway's listener(s), e.g. [{name: gateway-svc, namespace: tr-gateway, sectionName: https}].
+  parentRefs: []
+  hostnames: []
+  annotations: {}
+  filters: []
+  # The assistant may take up to 180 seconds to answer.
+  timeouts:
+    request: 300s
+
+# Identity is a header, so only the gateway may reach the pod: with this on, every other peer is refused.
+networkPolicy:
+  enabled: false
+  # Who may connect (NetworkPolicyPeer list), e.g. the gateway's namespace:
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: tr-gateway}}
+  from: []
+
+# The data volume: the instance's checkouts of the rules repository (one per work space) and its test
+# runs. Losing it loses only what was not yet pushed to git.remoteUrl.
+persistence:
+  enabled: true
+  # Use this PVC instead of making one.
+  existingClaim: ""
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  size: 2Gi
+  # Keep the PVC when the release is uninstalled (helm.sh/resource-policy: keep).
+  retain: true
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 768Mi
+  limits:
+    memory: 1Gi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+nameOverride: ""
+fullnameOverride: ""

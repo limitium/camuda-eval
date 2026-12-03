@@ -20,8 +20,11 @@ import org.springframework.boot.CommandLineRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -43,8 +46,9 @@ public class GitConfiguration {
     public DeployService deployService(GitRuleStore store,
                                        @Qualifier("dataRootPath") Path dataRootPath,
                                        DeployProperties deploy,
-                                       TestGate gate) {
-        return new DeployService(store, applications(deploy, dataRootPath), gate, deploy);
+                                       TestGate gate,
+                                       Role role) {
+        return new DeployService(store, applications(deploy, dataRootPath), gate, deploy, role.deploysOnly());
     }
 
     /** The applications this instance controls, as configured; none means nothing to deploy to. */
@@ -94,10 +98,25 @@ public class GitConfiguration {
 
 
     @Bean
-    public RemoteSync remoteSync(GitRuleStore store, @org.springframework.beans.factory.annotation.Value("${dmn.role:author}") String role) {
+    public RemoteSync remoteSync(GitRuleStore store, Role role) {
         RemoteSync sync = new RemoteSync(store);
-        sync.readOnly("deployer".equals(role));
+        sync.readOnly(role.deploysOnly());
         return sync;
+    }
+
+    /**
+     * The sync timer, owned by Spring. On shutdown the round in progress — a fetch or a push — is let
+     * finish (up to two conversations with the remote) instead of being cut off mid-write, which would
+     * leave JGit's .lock files behind; no new round starts.
+     */
+    @Bean
+    public ThreadPoolTaskScheduler gitSyncScheduler(GitProperties properties) {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.setThreadNamePrefix("git-sync-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(2 * Math.max(1, properties.getRemoteTimeoutSeconds()) + 5);
+        return scheduler;
     }
 
     @Bean
@@ -128,6 +147,7 @@ public class GitConfiguration {
     @Order(100)
     public CommandLineRunner gitInitialiser(GitProperties properties, GitRuleStore store, RemoteSync sync,
                                             Instances instances, DeployService deploys, DeployProperties deploy,
+                                            ThreadPoolTaskScheduler gitSyncScheduler,
                                             @Qualifier("dmnDir") Path dmnDir,
                                             @Qualifier("yamlDir") Path yamlDir) {
         return args -> {
@@ -140,7 +160,7 @@ public class GitConfiguration {
                 store.importLegacy(dmnDir, yamlDir);
                 log.info("rule repository ready at {}", store.workRoot());
                 instances.declare(deploy.getEnv(), deploys.serversDeclared());
-                startSync(properties, sync);
+                startSync(properties, sync, gitSyncScheduler);
             } catch (Exception e) {
                 log.error("could not prepare the rule repository at {}: {}",
                         store.workRoot(), e.getMessage(), e);
@@ -148,23 +168,20 @@ public class GitConfiguration {
         };
     }
 
-    /** Instances meet only in the remote: one round now, then on a timer. A daemon, so it never holds shutdown. */
-    private static void startSync(GitProperties properties, RemoteSync sync) {
+    /** Instances meet only in the remote: one round now, then on the timer. */
+    private static void startSync(GitProperties properties, RemoteSync sync, ThreadPoolTaskScheduler timer) {
         if (!sync.enabled()) {
             log.info("no remote repository configured: this instance works alone");
             return;
         }
         RemoteSync.Report first = sync.run();
-        log.info("first sync with {}: {}", properties.getRemoteUrl(), first.ok ? "ok" : first.error);
+        // The address may carry credentials (https://user:token@host/…): never logged as it is.
+        log.info("first sync with {}: {}", Urls.withoutCredentials(properties.getRemoteUrl()),
+                first.ok ? "ok" : Urls.withoutCredentials(first.error));
         if (properties.getSyncSeconds() <= 0) {
             return;
         }
-        java.util.concurrent.ScheduledExecutorService timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "git-sync");
-            t.setDaemon(true);
-            return t;
-        });
-        timer.scheduleWithFixedDelay(sync::run, properties.getSyncSeconds(), properties.getSyncSeconds(),
-                java.util.concurrent.TimeUnit.SECONDS);
+        Duration every = Duration.ofSeconds(properties.getSyncSeconds());
+        timer.scheduleWithFixedDelay(sync::run, Instant.now().plus(every), every);
     }
 }

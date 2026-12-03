@@ -1,20 +1,18 @@
 plugins {
-    id 'java'
+    id 'java-library'
 }
 
-sourceCompatibility = JavaVersion.VERSION_1_8
-targetCompatibility = JavaVersion.VERSION_1_8
-
 dependencies {
-    implementation 'org.camunda.bpm.dmn:camunda-engine-dmn:7.17.0'
-    implementation 'org.camunda.bpm.model:camunda-dmn-model:7.17.0'
+    // Camunda's types (DmnDecisionResult, VariableMap, ...) are part of this library's API.
+    api('org.camunda.bpm.dmn:camunda-engine-dmn:7.17.0') {
+        // feel-engine's shaded jar carries its own fastparse; the plain one its POM also brings in,
+        // when it comes first on a classpath, fails every FEEL expression with NoSuchMethodError
+        exclude group: 'com.lihaoyi'
+    }
+    api 'org.camunda.bpm.model:camunda-dmn-model:7.17.0'
     implementation 'org.yaml:snakeyaml:2.2'
     implementation 'org.slf4j:slf4j-api:1.7.36'
 
     testImplementation platform('org.junit:junit-bom:5.10.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
-}
-
-test {
-    useJUnitPlatform()
 }

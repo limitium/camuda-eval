@@ -1,29 +1,32 @@
 package limitium.art.camunda.backend.controller;
 
-import jakarta.servlet.http.HttpServletRequest;
 import limitium.art.camunda.backend.config.GitProperties;
+import limitium.art.camunda.backend.config.IdentityFilter;
 import limitium.art.camunda.backend.deploy.DeployProperties;
 import limitium.art.camunda.backend.deploy.DeployService;
 import limitium.art.camunda.backend.git.RemoteSync;
-import limitium.art.camunda.backend.git.UserContext;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import org.eclipse.jgit.api.errors.GitAPIException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Collections;
+import java.io.IOException;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * The applications this instance controls: what each runs and its history, read back from
  * its topic; deploying, redeploying, putting a release back, and publishing a draft.
+ *
+ * <p>A deploy whose publish failed is still 200 with {@code complete: false} and the reason: the
+ * tests ran and the request was valid, and the screen says the topic did not take it (redeploying
+ * repeats it). Refusals — nothing was sent — are errors, with their code.
  */
 @RestController
 @RequestMapping("/api/applications")
@@ -31,21 +34,14 @@ public class DeployController {
 
     private final DeployService deploys;
     private final GitProperties git;
-    private final UserContext users;
     private final RemoteSync sync;
-    private final String env;
-    private final boolean allowDraftPublish;
+    private final DeployProperties deploy;
 
-    @Value("${dmn.role:author}")
-    private String role;
-
-    public DeployController(DeployService deploys, GitProperties git, UserContext users, DeployProperties deploy, RemoteSync sync) {
+    public DeployController(DeployService deploys, GitProperties git, DeployProperties deploy, RemoteSync sync) {
         this.deploys = deploys;
         this.git = git;
-        this.users = users;
+        this.deploy = deploy;
         this.sync = sync;
-        this.env = deploy.getEnv();
-        this.allowDraftPublish = deploy.isAllowDraftPublish();
     }
 
     public static class DeployRequest {
@@ -59,80 +55,63 @@ public class DeployController {
     }
 
     @GetMapping
-    public ResponseEntity<?> list() {
+    public Map<String, Object> list() {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("env", env);
-        body.put("allowDraftPublish", allowDraftPublish && !"deployer".equals(role));
+        body.put("env", deploy.getEnv());
+        body.put("allowDraftPublish", deploys.draftsAllowed());
         body.put("applications", deploys.overview());
-        return ResponseEntity.ok(body);
+        return body;
     }
 
     @GetMapping("/{name}")
-    public ResponseEntity<?> detail(@PathVariable String name) {
-        return run(() -> deploys.detail(name));
+    public Map<String, Object> detail(@PathVariable String name) {
+        requireGit();
+        return deploys.detail(name);
     }
 
     @PostMapping("/{name}/deploy")
-    public ResponseEntity<?> deploy(@PathVariable String name, @RequestBody DeployRequest request, HttpServletRequest http) {
-        return run(() -> {
-            if (sync.enabled()) {
-                sync.run(); // a version made on another instance may have just arrived
-            }
-            return deploys.deployRelease(name, request == null ? null : request.release, users.require(http));
-        });
+    public Map<String, Object> deploy(@PathVariable String name, @RequestBody DeployRequest request,
+                                      @RequestAttribute(IdentityFilter.USER) String user) throws IOException {
+        requireGit();
+        if (sync.enabled()) {
+            sync.run(); // a version made on another instance may have just arrived
+        }
+        return deploys.deployRelease(name, request == null ? null : request.release, user);
     }
 
     @PostMapping("/{name}/redeploy")
-    public ResponseEntity<?> redeploy(@PathVariable String name, HttpServletRequest http) {
-        return run(() -> deploys.redeploy(name, users.require(http)));
+    public Map<String, Object> redeploy(@PathVariable String name, @RequestAttribute(IdentityFilter.USER) String user) throws IOException {
+        requireGit();
+        return deploys.redeploy(name, user);
     }
 
     @PostMapping("/{name}/restore")
-    public ResponseEntity<?> restore(@PathVariable String name, HttpServletRequest http) {
-        return run(() -> deploys.restore(name, users.require(http)));
+    public Map<String, Object> restore(@PathVariable String name, @RequestAttribute(IdentityFilter.USER) String user) throws IOException {
+        requireGit();
+        return deploys.restore(name, user);
     }
 
+    /** Refused (DRAFT_PUBLISH_DISABLED) wherever drafts are not allowed, a deploy-only instance always. */
     @PostMapping("/{name}/draft")
-    public ResponseEntity<?> draft(@PathVariable String name, @RequestBody DraftRequest request, HttpServletRequest http) {
-        if ("deployer".equals(role)) {
-            return error(HttpStatus.FORBIDDEN, "drafts are not published from a deploy-only instance");
-        }
+    public Map<String, Object> draft(@PathVariable String name, @RequestBody DraftRequest request,
+                                     @RequestAttribute(IdentityFilter.USER) String user) throws IOException, GitAPIException {
+        requireGit();
         if (request == null || !request.confirm) {
-            return error(HttpStatus.BAD_REQUEST, "publishing a draft replaces what " + name + " runs for everyone; confirm it");
+            throw ApiException.badRequest("publishing a draft replaces what " + name + " runs for everyone; confirm it");
         }
-        return run(() -> deploys.publishDraft(name, request.workspace, users.require(http)));
+        return deploys.publishDraft(name, request.workspace, user);
     }
 
     /** For a space: every application, and which of the files it reads the space changed. */
     @GetMapping("/draft-preview")
-    public ResponseEntity<?> draftPreview(@RequestParam String workspace) {
-        return run(() -> deploys.draftPreview(workspace));
+    public List<Map<String, Object>> draftPreview(@RequestParam String workspace) throws IOException, GitAPIException {
+        requireGit();
+        return deploys.draftPreview(workspace);
     }
 
-    private interface Action {
-        Object run() throws Exception;
-    }
-
-    private ResponseEntity<?> run(Action action) {
+    private void requireGit() {
         if (!git.isEnabled()) {
-            return error(HttpStatus.NOT_FOUND, "this instance keeps no git history");
+            throw ApiException.noGit();
         }
-        try {
-            return ResponseEntity.ok(action.run());
-        } catch (DeployService.Refused e) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("code", e.code);
-            body.put("error", e.getMessage());
-            if (e.details != null) {
-                body.put("details", e.details);
-            }
-            return ResponseEntity.status("NO_SUCH_APPLICATION".equals(e.code) ? HttpStatus.NOT_FOUND : HttpStatus.CONFLICT).body(body);
-        } catch (Exception e) {
-            return error(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage());
-        }
-    }
-
-    private ResponseEntity<Map<String, Object>> error(HttpStatus status, String message) {
-        return ResponseEntity.status(status).body(Collections.singletonMap("error", message));
     }
 }

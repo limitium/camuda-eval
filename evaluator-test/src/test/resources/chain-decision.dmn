@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions id="ChainDecisions" name="Chain Decision Definitions"
+  namespace="http://camunda.org/schema/1.0/dmn"
+  xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/">
+
+  <!-- Tier from spend; every spend gets one. -->
+  <decision id="Tier" name="Tier">
+    <decisionTable id="TierTable" hitPolicy="FIRST">
+      <input id="Input_spend" label="Spend">
+        <inputExpression id="InputExpression_spend" typeRef="number"><text>spend</text></inputExpression>
+      </input>
+      <output id="Output_tier" label="Tier" name="tier" typeRef="string"/>
+      <rule id="Tier_gold">
+        <inputEntry id="Tier_gold_in"><text>&gt;= 1000</text></inputEntry>
+        <outputEntry id="Tier_gold_out"><text>"gold"</text></outputEntry>
+      </rule>
+      <rule id="Tier_silver">
+        <inputEntry id="Tier_silver_in"><text>&gt;= 100</text></inputEntry>
+        <outputEntry id="Tier_silver_out"><text>"silver"</text></outputEntry>
+      </rule>
+      <rule id="Tier_bronze">
+        <inputEntry id="Tier_bronze_in"><text>-</text></inputEntry>
+        <outputEntry id="Tier_bronze_out"><text>"bronze"</text></outputEntry>
+      </rule>
+    </decisionTable>
+  </decision>
+
+  <!-- Two results from the tier; bronze gets no rule at all. -->
+  <decision id="Discount" name="Discount">
+    <informationRequirement id="Discount_needs_Tier">
+      <requiredDecision href="#Tier"/>
+    </informationRequirement>
+    <decisionTable id="DiscountTable" hitPolicy="UNIQUE">
+      <input id="Input_tier" label="Tier">
+        <inputExpression id="InputExpression_tier" typeRef="string"><text>tier</text></inputExpression>
+      </input>
+      <output id="Output_discount" label="Discount" name="discount" typeRef="string"/>
+      <output id="Output_code" label="Code" name="code" typeRef="string"/>
+      <rule id="Discount_gold">
+        <inputEntry id="Discount_gold_in"><text>"gold"</text></inputEntry>
+        <outputEntry id="Discount_gold_discount"><text>"15%"</text></outputEntry>
+        <outputEntry id="Discount_gold_code"><text>"G"</text></outputEntry>
+      </rule>
+      <rule id="Discount_silver">
+        <inputEntry id="Discount_silver_in"><text>"silver"</text></inputEntry>
+        <outputEntry id="Discount_silver_discount"><text>"5%"</text></outputEntry>
+        <outputEntry id="Discount_silver_code"><text>"S"</text></outputEntry>
+      </rule>
+    </decisionTable>
+  </decision>
+
+  <!-- Nothing to cover: its coverage must not take the report of the tables with it. -->
+  <decision id="Label" name="Label">
+    <variable name="label" typeRef="string"/>
+    <literalExpression id="Label_expression"><text>"tier " + tier</text></literalExpression>
+  </decision>
+
+</definitions>

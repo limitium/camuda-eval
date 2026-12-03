@@ -1,16 +1,20 @@
 package limitium.art.camunda.evaluator.testspec;
 
+import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.nodes.Tag;
+import org.yaml.snakeyaml.representer.Representer;
+import org.yaml.snakeyaml.resolver.Resolver;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Reads the columnar test format.
@@ -140,7 +144,10 @@ public final class TestSpecReader {
     }
 
     private static Object load(String yamlContent) {
-        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        LoaderOptions options = new LoaderOptions();
+        // Dumper options are required to pass a resolver; nothing is written with them.
+        DumperOptions dumping = new DumperOptions();
+        Yaml yaml = new Yaml(new SafeConstructor(options), new Representer(dumping), dumping, options, new CellTypes());
         try {
             InputStream in = new ByteArrayInputStream(yamlContent.getBytes("UTF-8"));
             return yaml.load(in);
@@ -148,6 +155,26 @@ public final class TestSpecReader {
             throw new IllegalStateException("UTF-8 unavailable", e);
         } catch (RuntimeException e) {
             throw new TestSpecException("could not parse YAML: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * How an unquoted cell is typed: YAML 1.1 as SnakeYAML reads it, less two rules that turn test
+     * data into something it is not. A date stays the text it was written as, rather than becoming a
+     * java.util.Date at midnight UTC that is written back as "Mon Jan 15 …". And only true and false
+     * are booleans: yes, no, on and off stay text, so the country code NO is Norway, not false.
+     */
+    private static final class CellTypes extends Resolver {
+        private static final Pattern TRUE_OR_FALSE = Pattern.compile("^(?:true|True|TRUE|false|False|FALSE)$");
+
+        @Override
+        protected void addImplicitResolvers() {
+            addImplicitResolver(Tag.BOOL, TRUE_OR_FALSE, "tTfF", 10);
+            addImplicitResolver(Tag.INT, INT, "-+0123456789");
+            addImplicitResolver(Tag.FLOAT, FLOAT, "-+0123456789.");
+            addImplicitResolver(Tag.MERGE, MERGE, "<", 10);
+            addImplicitResolver(Tag.NULL, NULL, "~nN\0", 10);
+            addImplicitResolver(Tag.NULL, EMPTY, null, 10);
         }
     }
 
@@ -160,9 +187,5 @@ public final class TestSpecReader {
         public TestSpecException(String message, Throwable cause) {
             super(message, cause);
         }
-    }
-
-    static List<Object> emptyList() {
-        return Collections.emptyList();
     }
 }

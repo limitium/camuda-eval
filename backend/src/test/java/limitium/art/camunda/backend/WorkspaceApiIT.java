@@ -330,6 +330,7 @@ class WorkspaceApiIT {
         if (user != null) {
             request.setHeader("X-Forwarded-User", user);
         }
+        request.setHeader("X-Requested-By", "camunda-eval");
         try (CloseableHttpClient client = HttpClients.createDefault()) {
             return client.execute(request, response -> {
                 Header etag = response.getFirstHeader("ETag");

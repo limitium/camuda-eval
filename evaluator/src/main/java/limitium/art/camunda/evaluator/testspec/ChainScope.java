@@ -46,15 +46,21 @@ public final class ChainScope {
     public final Map<String, String> outputs;
     /** Every value any table in the full chain checks: the columns a test of this decision may have. */
     public final Set<String> anyInput;
+    /**
+     * Required decisions the test supplies some but not all results of, to the ones it supplies. Such a
+     * decision still runs, and what it gives replaces the supplied values, so those columns test nothing.
+     */
+    public final Map<String, Set<String>> partlySupplied;
 
     private ChainScope(String end, List<String> runs, Set<String> cut, List<String> needed,
-                       Map<String, String> outputs, Set<String> anyInput) {
+                       Map<String, String> outputs, Set<String> anyInput, Map<String, Set<String>> partlySupplied) {
         this.end = end;
         this.runs = runs;
         this.cut = cut;
         this.needed = needed;
         this.outputs = outputs;
         this.anyInput = anyInput;
+        this.partlySupplied = partlySupplied;
     }
 
     public static ChainScope of(String dmnXml, String end, Collection<String> supplied) {
@@ -65,7 +71,8 @@ public final class ChainScope {
         Set<String> given = new HashSet<String>(supplied);
         List<String> runs = new ArrayList<String>();
         Set<String> cut = new LinkedHashSet<String>();
-        visit(end, tables, given, runs, cut, new HashSet<String>());
+        Map<String, Set<String>> partly = new LinkedHashMap<String, Set<String>>();
+        visit(end, tables, given, runs, cut, partly, new HashSet<String>());
 
         Set<String> produced = new HashSet<String>();
         Map<String, String> outputs = new LinkedHashMap<String, String>();
@@ -94,12 +101,12 @@ public final class ChainScope {
 
         Set<String> anyInput = new LinkedHashSet<String>();
         collectInputs(end, tables, anyInput, new HashSet<String>());
-        return new ChainScope(end, runs, cut, needed, outputs, anyInput);
+        return new ChainScope(end, runs, cut, needed, outputs, anyInput, partly);
     }
 
     /** Post-order: what a decision needs runs before it, unless the test supplies all it gives. */
     private static void visit(String id, Map<String, DecisionTableReader.Table> tables, Set<String> given,
-                              List<String> runs, Set<String> cut, Set<String> seen) {
+                              List<String> runs, Set<String> cut, Map<String, Set<String>> partly, Set<String> seen) {
         if (!seen.add(id) || !tables.containsKey(id)) {
             return;
         }
@@ -107,9 +114,20 @@ public final class ChainScope {
             DecisionTableReader.Table required = tables.get(upstream);
             if (required != null && suppliesAll(required, given)) {
                 cut.add(upstream);
-            } else {
-                visit(upstream, tables, given, runs, cut, seen);
+                continue;
             }
+            if (required != null) {
+                Set<String> some = new LinkedHashSet<String>();
+                for (DecisionTableReader.Column column : required.outputs) {
+                    if (given.contains(name(column))) {
+                        some.add(name(column));
+                    }
+                }
+                if (!some.isEmpty()) {
+                    partly.put(upstream, some);
+                }
+            }
+            visit(upstream, tables, given, runs, cut, partly, seen);
         }
         runs.add(id);
     }
@@ -151,8 +169,12 @@ public final class ChainScope {
      * require the cut ones, so the engine takes the supplied value instead of computing it.
      */
     public static String cutXml(String dmnXml, String end, Collection<String> supplied) {
-        ChainScope scope = of(dmnXml, end, supplied);
-        if (scope.cut.isEmpty()) {
+        return of(dmnXml, end, supplied).cutXml(dmnXml);
+    }
+
+    /** {@link #cutXml(String, String, Collection)} for a scope already worked out from the same file. */
+    public String cutXml(String dmnXml) {
+        if (cut.isEmpty()) {
             return dmnXml;
         }
         try {
@@ -164,7 +186,7 @@ public final class ChainScope {
             NodeList decisions = doc.getElementsByTagNameNS("*", "decision");
             for (int i = 0; i < decisions.getLength(); i++) {
                 Element decision = (Element) decisions.item(i);
-                if (!scope.runs.contains(decision.getAttribute("id"))) {
+                if (!runs.contains(decision.getAttribute("id"))) {
                     continue;
                 }
                 List<Node> drop = new ArrayList<Node>();
@@ -175,7 +197,7 @@ public final class ChainScope {
                         NodeList targets = ((Element) child).getElementsByTagNameNS("*", "requiredDecision");
                         if (targets.getLength() > 0) {
                             String href = ((Element) targets.item(0)).getAttribute("href");
-                            if (scope.cut.contains(href.startsWith("#") ? href.substring(1) : href)) {
+                            if (cut.contains(href.startsWith("#") ? href.substring(1) : href)) {
                                 drop.add(child);
                             }
                         }

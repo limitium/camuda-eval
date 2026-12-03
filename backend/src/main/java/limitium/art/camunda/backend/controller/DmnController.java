@@ -2,47 +2,65 @@ package limitium.art.camunda.backend.controller;
 
 import limitium.art.camunda.backend.git.WorkspaceResolver;
 import limitium.art.camunda.backend.service.VersionedFiles;
+import limitium.art.camunda.evaluator.testspec.TestSpec;
 import limitium.art.camunda.evaluator.testspec.TestSpecHints;
 import limitium.art.camunda.evaluator.testspec.TestSpecValidator;
-import limitium.art.camunda.evaluator.testspec.TestSpec;
 import limitium.art.camunda.evaluator.testspec.TestSpecWriter;
 import org.camunda.bpm.model.dmn.Dmn;
 import org.camunda.bpm.model.dmn.DmnModelInstance;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.camunda.bpm.model.dmn.instance.Decision;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.util.*;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+/**
+ * A space's tables (DMN files): listed, read with their version, created, saved over the version the
+ * caller saw, and removed. Content is checked as the bytes it arrived as — the XML says its own
+ * encoding — never through the platform's default charset.
+ */
 @RestController
 @RequestMapping("/api/dmn")
 public class DmnController {
 
+    private static final String SUFFIX = ".dmn";
+
     /** The flat directories, used only when the git layer is off. */
-    @Autowired
-    private Path dmnDir;
+    private final Path dmnDir;
+    private final Path yamlDir;
+    private final WorkspaceResolver workspaces;
+    private final VersionedFiles files;
 
-    @Autowired
-    private Path yamlDir;
-
-    @Autowired
-    private Path runsDir;
-
-    @Autowired
-    private WorkspaceResolver workspaces;
-
-    @Autowired
-    private VersionedFiles files;
+    public DmnController(@Qualifier("dmnDir") Path dmnDir, @Qualifier("yamlDir") Path yamlDir,
+                         WorkspaceResolver workspaces, VersionedFiles files) {
+        this.dmnDir = dmnDir;
+        this.yamlDir = yamlDir;
+        this.workspaces = workspaces;
+        this.files = files;
+    }
 
     private Path dmn(String ws) {
         return workspaces.dmnDir(ws, dmnDir);
@@ -53,97 +71,73 @@ public class DmnController {
     }
 
     @GetMapping
-    public ResponseEntity<List<Map<String, Object>>> listDmnFiles(
-            @RequestParam(value = "ws", required = false) String ws) {
+    public List<Map<String, Object>> listDmnFiles(@RequestParam(value = "ws", required = false) String ws) throws IOException {
         Path dir = dmn(ws);
         if (Files.notExists(dir)) {
-            return ResponseEntity.ok(new ArrayList<>());
+            return Collections.emptyList();
         }
-        try (var stream = Files.list(dir)) {
-            var list = stream
-                    .filter(p -> p.toString().endsWith(".dmn"))
-                    .map(this::fileInfo)
+        try (Stream<Path> stream = Files.list(dir)) {
+            return stream
+                    .filter(p -> p.toString().endsWith(SUFFIX))
+                    .map(DmnController::fileInfo)
                     .collect(Collectors.toList());
-            return ResponseEntity.ok(list);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
     }
 
     /** Returns the content with its ETag, which a later save must present as If-Match. */
     @GetMapping("/{name}")
     public ResponseEntity<byte[]> getDmnFile(@PathVariable String name,
-                                             @RequestParam(value = "ws", required = false) String ws) {
+                                             @RequestParam(value = "ws", required = false) String ws) throws IOException {
         Path file = workspaces.file(dmn(ws), name);
         if (Files.notExists(file)) {
             return ResponseEntity.notFound().build();
         }
-        try {
-            byte[] content = Files.readAllBytes(file);
-            return ResponseEntity.ok()
-                    .contentType(MediaType.parseMediaType("application/xml"))
-                    .eTag(VersionedFiles.etag(content))
-                    .body(content);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-        }
+        byte[] content = Files.readAllBytes(file);
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/xml"))
+                .eTag(VersionedFiles.etag(content))
+                .body(content);
     }
 
     @PostMapping
-    public ResponseEntity<Map<String, Object>> uploadDmnFile(
-            @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "name", required = false) String name,
-            @RequestParam(value = "ws", required = false) String ws) {
-        
+    public Map<String, Object> uploadDmnFile(@RequestParam("file") MultipartFile file,
+                                             @RequestParam(value = "name", required = false) String name,
+                                             @RequestParam(value = "ws", required = false) String ws) throws IOException {
         if (file.isEmpty()) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "file is required"));
+            throw ApiException.badRequest("file is required");
         }
-        
-        String fileName = Optional.ofNullable(name).orElse(file.getOriginalFilename());
-        if (!fileName.endsWith(".dmn")) {
-            fileName = fileName + ".dmn";
+        String fileName = name != null ? name : file.getOriginalFilename();
+        if (fileName == null || fileName.isBlank()) {
+            throw ApiException.badRequest("name the file");
         }
-        
-        // Validate DMN content before saving
-        try {
-            String dmnContent = new String(file.getBytes());
-            Map<String, Object> validationResult = validateDmnContentInternal(dmnContent);
-            if (!(Boolean) validationResult.get("valid")) {
-                return ResponseEntity.badRequest()
-                        .body(Collections.singletonMap("error", 
-                                "Invalid DMN file: " + validationResult.get("error")));
-            }
-        } catch (IOException e) {
-            return ResponseEntity.badRequest()
-                    .body(Collections.singletonMap("error", "Failed to read file content"));
+        if (!fileName.endsWith(SUFFIX)) {
+            fileName = fileName + SUFFIX;
         }
-        
+
+        byte[] bytes = file.getBytes();
+        String problem = problemWith(bytes);
+        if (problem != null) {
+            throw ApiException.badRequest("Invalid DMN file: " + problem);
+        }
+
         Path dst = workspaces.file(dmn(ws), fileName);
-        try {
-            byte[] bytes = file.getBytes();
-            if (workspaces.requirePrecondition()) {
-                // Upload creates. Replacing an existing file this way would skip the precondition every
-                // other write carries, so where editing is shared it is refused and the caller edits
-                // instead. Created atomically: of two uploads racing, exactly one wins.
-                if (!files.create(dst, bytes)) {
-                    return ResponseEntity.status(HttpStatus.CONFLICT).body(Collections.singletonMap("error",
-                            fileName + " already exists in this working space; edit it rather than upload over it"));
-                }
-            } else {
-                VersionedFiles.writeAtomically(dst, bytes);
+        if (workspaces.requirePrecondition()) {
+            // Upload creates. Replacing an existing file this way would skip the precondition every
+            // other write carries, so where editing is shared it is refused and the caller edits
+            // instead. Created atomically: of two uploads racing, exactly one wins.
+            if (!files.create(dst, bytes)) {
+                throw ApiException.conflict(fileName + " already exists in this working space; edit it rather than upload over it");
             }
-
-            // The paired test spec, generated from the table, unless one is already there.
-            String base = fileName.substring(0, fileName.length() - 4);
-            Path yamlFile = workspaces.file(yaml(ws), base + ".yaml");
-            files.create(yamlFile, testSpecSkeleton(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-
-            return ResponseEntity.ok(fileInfo(dst));
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Collections.singletonMap("error", "Failed to save file"));
+        } else {
+            VersionedFiles.writeAtomically(dst, bytes);
         }
+
+        // The paired test spec, generated from the table, unless one is already there.
+        String base = fileName.substring(0, fileName.length() - SUFFIX.length());
+        Path yamlFile = workspaces.file(yaml(ws), base + ".yaml");
+        files.create(yamlFile, testSpecSkeleton(new String(bytes, StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8));
+
+        return fileInfo(dst);
     }
 
     @PutMapping("/{name}")
@@ -151,63 +145,39 @@ public class DmnController {
             @PathVariable String name,
             @RequestParam(value = "ws", required = false) String ws,
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
-            @RequestBody byte[] content) {
-
-        if (content.length == 0) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "Body required"));
+            @RequestBody byte[] content) throws IOException {
+        if (!name.endsWith(SUFFIX)) {
+            throw ApiException.badRequest("a table is saved as a " + SUFFIX + " file, not " + name);
         }
-
-        Map<String, Object> validationResult = validateDmnContentInternal(new String(content));
-        if (!(Boolean) validationResult.get("valid")) {
-            return ResponseEntity.badRequest()
-                    .body(Collections.singletonMap("error",
-                            "Invalid DMN content: " + validationResult.get("error")));
+        String problem = problemWith(content);
+        if (problem != null) {
+            throw ApiException.badRequest("Invalid DMN content: " + problem);
         }
-
         Path dst = workspaces.file(dmn(ws), name);
-        try {
-            VersionedFiles.WriteResult result =
-                    files.write(dst, content, ifMatch, workspaces.requirePrecondition());
-            return ResponseEntity.status(result.status).eTag(result.etag).body(result.body);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Collections.singletonMap("error", "Failed to update file"));
-        }
-    }
-
-    @PostMapping("/validate")
-    public ResponseEntity<Map<String, Object>> validateDmnContent(
-            @RequestBody String dmnContent) {
-        
-        Map<String, Object> validationResult = validateDmnContentInternal(dmnContent);
-        return ResponseEntity.ok(validationResult);
+        VersionedFiles.WriteResult result = files.write(dst, content, ifMatch, workspaces.requirePrecondition());
+        return ResponseEntity.status(result.status).eTag(result.etag).body(result.body);
     }
 
     /**
      * Removes a file and its tests, if the caller's {@code If-Match} names the version on disk — removing
-     * a version you have not seen discards a colleague's work as surely as overwriting it. Test-run
-     * history is kept: it is shared by every space with a file of this name.
+     * a version you have not seen discards a colleague's work as surely as overwriting it.
      */
     @DeleteMapping("/{name}")
     public ResponseEntity<?> deleteDmnFile(@PathVariable String name,
                                            @RequestParam(value = "ws", required = false) String ws,
-                                           @RequestHeader(value = "If-Match", required = false) String ifMatch) {
+                                           @RequestHeader(value = "If-Match", required = false) String ifMatch) throws IOException {
         Path file = workspaces.file(dmn(ws), name);
-        try {
-            VersionedFiles.WriteResult result = files.delete(file, ifMatch, workspaces.requirePrecondition());
-            if (!result.ok()) {
-                return ResponseEntity.status(result.status).body(result.body);
-            }
-            String fileName = file.getFileName().toString();
-            if (fileName.endsWith(".dmn")) {
-                String base = fileName.substring(0, fileName.length() - 4);
-                Path yaml = workspaces.file(yaml(ws), base + ".yaml");
-                files.delete(yaml, null, false);
-            }
-            return ResponseEntity.noContent().build();
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        VersionedFiles.WriteResult result = files.delete(file, ifMatch, workspaces.requirePrecondition());
+        if (!result.ok()) {
+            return ResponseEntity.status(result.status).body(result.body);
         }
+        String fileName = file.getFileName().toString();
+        if (fileName.endsWith(SUFFIX)) {
+            String base = fileName.substring(0, fileName.length() - SUFFIX.length());
+            Path yaml = workspaces.file(yaml(ws), base + ".yaml");
+            files.delete(yaml, null, false);
+        }
+        return ResponseEntity.noContent().build();
     }
 
     /**
@@ -216,7 +186,7 @@ public class DmnController {
      * tedious part, and for a chained decision it is not even obvious — the names are the upstream
      * inputs, not the ones the decision declares.
      */
-    private String testSpecSkeleton(String dmnContent) {
+    private static String testSpecSkeleton(String dmnContent) {
         try {
             TestSpec skeleton = TestSpecHints.skeleton(dmnContent);
             return skeleton.decisions.isEmpty() ? "tests: []\n" : TestSpecWriter.write(skeleton);
@@ -232,24 +202,19 @@ public class DmnController {
      */
     @GetMapping("/{name}/test-problems")
     public ResponseEntity<?> testProblems(@PathVariable String name,
-                                          @RequestParam(value = "ws", required = false) String ws) {
+                                          @RequestParam(value = "ws", required = false) String ws) throws IOException {
         Path dmn = workspaces.file(dmn(ws), name);
         if (Files.notExists(dmn)) {
             return ResponseEntity.notFound().build();
         }
-        String base = name.endsWith(".dmn") ? name.substring(0, name.length() - 4) : name;
+        String base = name.endsWith(SUFFIX) ? name.substring(0, name.length() - SUFFIX.length()) : name;
         Path yaml = workspaces.file(yaml(ws), base + ".yaml");
-        try {
-            String spec = Files.exists(yaml) ? Files.readString(yaml) : "tests: []\n";
-            List<TestSpecValidator.Problem> problems =
-                    TestSpecValidator.validate(Files.readString(dmn), spec);
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("problems", problems);
-            body.put("hasErrors", TestSpecValidator.hasErrors(problems));
-            return ResponseEntity.ok(body);
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
-        }
+        String spec = Files.exists(yaml) ? Files.readString(yaml) : "tests: []\n";
+        List<TestSpecValidator.Problem> problems = TestSpecValidator.validate(Files.readString(dmn), spec);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("problems", problems);
+        body.put("hasErrors", TestSpecValidator.hasErrors(problems));
+        return ResponseEntity.ok(body);
     }
 
     /**
@@ -258,23 +223,21 @@ public class DmnController {
      */
     @GetMapping("/{name}/test-hints")
     public ResponseEntity<?> testHints(@PathVariable String name,
-                                       @RequestParam(value = "ws", required = false) String ws) {
+                                       @RequestParam(value = "ws", required = false) String ws) throws IOException {
         Path file = workspaces.file(dmn(ws), name);
         if (Files.notExists(file)) {
             return ResponseEntity.notFound().build();
         }
+        List<TestSpecHints.DecisionHint> hints;
         try {
-            List<TestSpecHints.DecisionHint> hints = TestSpecHints.of(Files.readString(file));
-            return ResponseEntity.ok(Collections.singletonMap("decisions", hints));
-        } catch (IOException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            hints = TestSpecHints.of(Files.readString(file));
         } catch (RuntimeException e) {
-            return ResponseEntity.badRequest()
-                    .body(Collections.singletonMap("error", "could not read decisions: " + e.getMessage()));
+            throw ApiException.badRequest("could not read decisions: " + e.getMessage());
         }
+        return ResponseEntity.ok(Collections.singletonMap("decisions", hints));
     }
 
-    private Map<String, Object> fileInfo(Path p) {
+    private static Map<String, Object> fileInfo(Path p) {
         try {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("name", p.getFileName().toString());
@@ -285,57 +248,27 @@ public class DmnController {
             return Collections.singletonMap("name", p.getFileName().toString());
         }
     }
-    
-    private Map<String, Object> validateDmnContentInternal(String dmnContent) {
-        Map<String, Object> result = new HashMap<>();
-        
-        try {
-            // Check if content is empty
-            if (dmnContent == null || dmnContent.trim().isEmpty()) {
-                result.put("valid", false);
-                result.put("error", "DMN content is empty");
-                return result;
-            }
-            
-            // Try to parse as XML first
-            try {
-                ByteArrayInputStream inputStream = new ByteArrayInputStream(dmnContent.getBytes());
-                DmnModelInstance modelInstance = Dmn.readModelFromStream(inputStream);
-                
-                if (modelInstance == null) {
-                    result.put("valid", false);
-                    result.put("error", "Failed to parse DMN model - no model instance created");
-                    return result;
-                }
-                
-                // Check if it's a valid DMN model
-                if (modelInstance.getDefinitions() == null) {
-                    result.put("valid", false);
-                    result.put("error", "Invalid DMN structure - missing definitions element");
-                    return result;
-                }
-                
-                // Check for at least one decision
-                if (modelInstance.getModelElementsByType(org.camunda.bpm.model.dmn.instance.Decision.class).isEmpty()) {
-                    result.put("valid", false);
-                    result.put("error", "DMN model must contain at least one decision");
-                    return result;
-                }
-                
-                result.put("valid", true);
-                result.put("error", null);
-                return result;
-                
-            } catch (Exception e) {
-                result.put("valid", false);
-                result.put("error", "XML parsing error: " + e.getMessage());
-                return result;
-            }
-            
-        } catch (Exception e) {
-            result.put("valid", false);
-            result.put("error", "Unexpected error during validation: " + e.getMessage());
-            return result;
+
+    /** Why the bytes are not a table this engine can run (null when they are), parsed as they arrived. */
+    static String problemWith(byte[] content) {
+        if (content == null || new String(content, StandardCharsets.UTF_8).isBlank()) {
+            return "DMN content is empty";
         }
+        DmnModelInstance model;
+        try {
+            model = Dmn.readModelFromStream(new ByteArrayInputStream(content));
+        } catch (Exception e) {
+            return "XML parsing error: " + e.getMessage();
+        }
+        if (model == null) {
+            return "Failed to parse DMN model - no model instance created";
+        }
+        if (model.getDefinitions() == null) {
+            return "Invalid DMN structure - missing definitions element";
+        }
+        if (model.getModelElementsByType(Decision.class).isEmpty()) {
+            return "DMN model must contain at least one decision";
+        }
+        return null;
     }
 }

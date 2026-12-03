@@ -41,7 +41,7 @@
               <span class="inline-flex flex-none rounded-full" :class="hop.already ? 'opacity-50' : ''">
                 <LineBullet :line="hop.into" :main-branch="app.info.mainBranch" size="lg" />
               </span>
-              <span class="font-bold whitespace-nowrap" :class="hop.already ? 'text-ink-3' : 'text-ink'">{{ lineName(hop.into, app.info.mainBranch) }}</span>
+              <span class="font-bold whitespace-nowrap" :class="hop.already ? 'text-ink-3' : 'text-ink'">{{ hop.into }}</span>
             </span>
             <span class="state pl-10" :class="STATE[stepClass(hop)]">{{ stepWord(hop, i) }}</span>
             <span v-if="stepDetail(hop, i)" class="pl-10 text-xs text-ink-3">{{ stepDetail(hop, i) }}</span>
@@ -124,7 +124,7 @@ import { useBar } from '../lib/bar';
 import { routeColour } from '../lib/routes';
 import { space } from '../lib/space';
 import { useStickyFit } from '../lib/stickyFit';
-import { app, lineName, spaceIdFromRoute, spacePath } from '../store';
+import { app, spaceIdFromRoute, spacePath } from '../store';
 
 const route = useRoute();
 const router = useRouter();
@@ -152,7 +152,7 @@ const ghost = computed(() => {
 const ghostText = computed(() => {
   const hops = result.value?.hops || [];
   if (!hops.length || ['LANDED', 'NOTHING_TO_LAND'].includes(result.value.status)) return '';
-  const names = hops.filter((h) => !h.already).map((h) => lineName(h.into, app.info.mainBranch));
+  const names = hops.filter((h) => !h.already).map((h) => h.into);
   if (!names.length) return '';
   return names.length === 1 ? `Merges into ${names[0]}` : `Merges into ${names[0]}, then into ${names.slice(1).join(' and ')}`;
 });
@@ -201,7 +201,7 @@ const failureNotes = computed(() => Object.fromEntries(failingDomains.value.map(
   ? 'Fails in your committed changes too: fix it in your work space.'
   : 'Passes in your work space; fails only after the merge — something on the branch changed what it depends on.'])));
 const steps = computed(() => (result.value?.hops || []).filter((h) => !h.already).length);
-const landedLines = computed(() => (result.value?.hops || []).filter((h) => !h.already).map((h) => lineName(h.into, app.info.mainBranch)).join(', then '));
+const landedLines = computed(() => (result.value?.hops || []).filter((h) => !h.already).map((h) => h.into).join(', then '));
 
 function stepClass(hop) {
   if (hop.already) return 'done';
@@ -251,7 +251,7 @@ async function compute(apply = false) {
         // nothing kept
       }
       app.say(`Merged into ${landedLines.value}.`, 'clean');
-      space.open(ws);
+      space.open(ws).catch(() => {}); // a failed read is said above the steps
       loadHistory();
     } else if (r.status === 'MOVED') {
       app.say(r.message, 'needs');
@@ -266,7 +266,12 @@ async function compute(apply = false) {
 
 onMounted(async () => {
   loadHistory();
-  await space.open(ws);
+  try {
+    await space.open(ws);
+  } catch (e) {
+    error.value = `Nothing was merged: the work space could not be read (${e.message}).`;
+    return;
+  }
   if (!space.changes.length) compute(false);
 });
 
@@ -274,10 +279,11 @@ useBar(() => {
   const secondary = [{ label: 'Back to the work space', quiet: true, run: () => router.push(spacePath(ws)) }];
   const r = result.value;
   if (!r || space.changes.length) return { secondary };
-  if (r.status === 'LANDED' && !removed.value) {
+  // Only its owner may remove a work space; anyone else just goes back to it.
+  if (r.status === 'LANDED' && !removed.value && space.info?.owner === app.info.user) {
     return {
       secondary: [{ label: 'Keep the work space', quiet: true, run: () => router.push(spacePath(ws)) }],
-      primary: { label: `Remove ${space.info?.name || 'the work space'}`, run: removeSpace, busy: removing.value }
+      primary: { label: `Remove ${space.info?.name || 'the work space'}`, run: removeSpace, busy: removing.value, danger: true }
     };
   }
   if (r.status === 'LANDED') return { secondary: [], primary: { label: 'Make a release', run: () => router.push('/releases') } };

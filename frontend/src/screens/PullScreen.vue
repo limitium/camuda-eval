@@ -1,7 +1,7 @@
 <template>
   <div class="page-body" :class="{ wide: result?.status === 'CONFLICTS' }">
     <h1 class="flex flex-wrap items-center gap-3">
-      <LineBullet v-if="!refreshing && isLine" :line="from" :main-branch="app.info.mainBranch" size="lg" />
+      <LineBullet v-if="!refreshing && fromLine" :line="from" :main-branch="app.info.mainBranch" size="lg" />
       <span>{{ refreshing ? 'Pull the newest commit' : `Merge from ${from}` }}</span>
     </h1>
     <p v-if="refreshing" class="lede">Someone committed to {{ ws }} after you started changing it here. Pulling merges your uncommitted changes over their commit: what only one side changed is kept; anything both changed is a conflict you decide. Afterwards your changes are still uncommitted.</p>
@@ -51,6 +51,7 @@ import Resolver from '../components/Resolver.vue';
 import TestReport from '../components/TestReport.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
+import { isLine } from '../lib/routes';
 import { space } from '../lib/space';
 import { app, spaceIdFromRoute, spacePath } from '../store';
 
@@ -70,7 +71,7 @@ const busy = ref(false);
 const stale = ref(false);
 const answers = reactive({});
 
-const isLine = computed(() => from === app.info.mainBranch || /^release\//.test(from));
+const fromLine = computed(() => isLine(from, app.info.mainBranch));
 const hop = computed(() => result.value?.hops?.[0] || null);
 const conflicts = computed(() => hop.value?.conflicts || []);
 const answered = computed(() => conflicts.value.filter((c) => answers[c.id]).length);
@@ -95,7 +96,7 @@ async function compute(apply = false) {
     stale.value = false;
     if (r.status === 'PULLED' || r.status === 'REFRESHED') {
       app.say(refreshing ? `Pulled the newest commit of ${ws}.` : `Merged ${from} into ${ws}.`, 'clean');
-      space.open(ws);
+      space.open(ws).catch(() => {}); // a failed read is said above the steps
     }
   } catch (e) {
     error.value = e.message;
@@ -105,7 +106,12 @@ async function compute(apply = false) {
 }
 
 onMounted(async () => {
-  await space.open(ws);
+  try {
+    await space.open(ws);
+  } catch (e) {
+    error.value = `Nothing was merged: the work space could not be read (${e.message}).`;
+    return;
+  }
   if (refreshing || !space.changes.length) compute(false);
 });
 

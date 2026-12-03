@@ -89,10 +89,10 @@ class DeployServiceTest {
     @DisplayName("a domain gets exactly the files it reads, shared ones included; what it runs is read back")
     void domainGetsItsFiles() throws Exception {
         deploys.deployRelease("billing", "v1.1.0", "alice");
-        Map<String, Envelope> held = billingTopic.readBack();
+        Map<String, Envelope> held = billingTopic.readBack().running;
         assertEquals(List.of("fees", "pricing"), new ArrayList<>(held.keySet()));
         assertEquals("v1.1.0", held.get("pricing").release);
-        assertTrue(pricingTopic.readBack().isEmpty(), "other domains are untouched");
+        assertTrue(pricingTopic.readBack().running.isEmpty(), "other domains are untouched");
         Map<String, Object> billing = deploys.overview().get(1);
         assertEquals(true, billing.get("inStep"));
     }
@@ -111,7 +111,7 @@ class DeployServiceTest {
         assertEquals("TESTS_FAILED", refused.code);
         TestGate.Report report = (TestGate.Report) refused.details;
         assertFalse(report.passed);
-        assertTrue(pricingTopic.readBack().isEmpty(), "nothing reached the topic");
+        assertTrue(pricingTopic.readBack().running.isEmpty(), "nothing reached the topic");
     }
 
     @Test
@@ -124,7 +124,7 @@ class DeployServiceTest {
         }
         assertEquals("MISSING_FILES", assertThrows(DeployService.Refused.class, () -> deploys.deployRelease("billing", "v1.1.2", "alice")).code);
         deploys.deployRelease("pricing", "v1.1.2", "alice");
-        assertEquals(List.of("pricing"), new ArrayList<>(pricingTopic.readBack().keySet()));
+        assertEquals(List.of("pricing"), new ArrayList<>(pricingTopic.readBack().running.keySet()));
     }
 
     @Test
@@ -142,7 +142,7 @@ class DeployServiceTest {
         assertEquals(List.of("pricing"), preview.get(1).get("changed"), "billing reads the shared pricing rules too");
 
         deploys.publishDraft("pricing", id.branch(), "bob");
-        assertEquals(id.branch(), pricingTopic.readBack().get("pricing").workspace);
+        assertEquals(id.branch(), pricingTopic.readBack().running.get("pricing").workspace);
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> history = (List<Map<String, Object>>) deploys.detail("pricing").get("history");
         assertEquals(2, history.size());
@@ -150,7 +150,7 @@ class DeployServiceTest {
         assertEquals("v1.1.0", history.get(1).get("release"));
 
         deploys.restore("pricing", "alice");
-        assertEquals("v1.1.0", pricingTopic.readBack().get("pricing").release);
+        assertEquals("v1.1.0", pricingTopic.readBack().running.get("pricing").release);
     }
 
     @Test
@@ -178,9 +178,97 @@ class DeployServiceTest {
         instances.declare("stg", List.of(claimed));
         DeployService.Refused refused = assertThrows(DeployService.Refused.class, () -> deploys.deployRelease("pricing", "v1.1.0", "alice"));
         assertEquals("NOT_EXCLUSIVE", refused.code);
-        assertTrue(pricingTopic.readBack().isEmpty());
+        assertTrue(pricingTopic.readBack().running.isEmpty());
         deploys.deployRelease("billing", "v1.1.0", "alice");
-        assertEquals(2, billingTopic.readBack().size(), "billing's topic is its own");
+        assertEquals(2, billingTopic.readBack().running.size(), "billing's topic is its own");
+    }
+
+    @Test
+    @DisplayName("a topic that is missing or misconfigured refuses the deploy before anything is sent")
+    void topicNotReadyRefuses() throws Exception {
+        FileTarget missing = new FileTarget("pricing", root.resolve("topics/missing")) {
+            @Override
+            public List<String> check() {
+                return List.of("dmn-pricing-dev does not exist; create it compacted (cleanup.policy=compact) with one partition");
+            }
+        };
+        DeployService.Refused refused = assertThrows(DeployService.Refused.class,
+                () -> deploys(new DeployService.Application("pricing", null, missing)).deployRelease("pricing", "v1.1.0", "alice"));
+        assertEquals("TOPIC_NOT_READY", refused.code);
+        assertEquals(1, ((List<?>) refused.details).size());
+        assertTrue(missing.readBack().running.isEmpty(), "nothing was sent");
+
+        FileTarget unreachable = new FileTarget("pricing", root.resolve("topics/down")) {
+            @Override
+            public List<String> check() {
+                throw new IllegalStateException("connection refused");
+            }
+        };
+        assertEquals("UNREACHABLE", assertThrows(DeployService.Refused.class,
+                () -> deploys(new DeployService.Application("pricing", null, unreachable)).deployRelease("pricing", "v1.1.0", "alice")).code);
+    }
+
+    @Test
+    @DisplayName("a record with fields this version does not know is read; one that cannot be read is a problem, not a failure")
+    void unknownFieldsAndBadRecords() throws Exception {
+        deploys.deployRelease("pricing", "v1.1.0", "alice");
+        Path topic = root.resolve("topics/pricing");
+        Path record = topic.resolve("pricing.json");
+        Files.writeString(record, Files.readString(record).replaceFirst("\\{", "{\"addedLater\":{\"x\":1},"));
+        Files.writeString(topic.resolve("stale.json"), "not an envelope");
+
+        RuleTarget.Held held = pricingTopic.readBack();
+        assertEquals("v1.1.0", held.running.get("pricing").release, "an unknown field is skipped");
+        assertTrue(held.unreadable.containsKey("stale"), String.valueOf(held.unreadable));
+        Map<String, Object> state = deploys.overview().get(0);
+        assertEquals(true, state.get("ok"), String.valueOf(state));
+        assertTrue(String.valueOf(state.get("problems")).contains("the record for stale cannot be read"), String.valueOf(state.get("problems")));
+
+        Map<String, Object> again = deploys.deployRelease("pricing", "v1.1.0", "alice");
+        assertEquals(true, again.get("complete"));
+        assertTrue(((Collection<?>) again.get("stopped")).contains("stale"), "the unreadable record is stopped");
+        assertTrue(pricingTopic.readBack().unreadable.isEmpty());
+    }
+
+    @Test
+    @DisplayName("a draft names the release it displaced; restore uses it once the topic's history of that release is gone")
+    void restoreAfterCompaction() throws Exception {
+        properties.setAllowDraftPublish(true);
+        deploys.deployRelease("pricing", "v1.1.0", "alice");
+        WorkspaceId id = WorkspaceId.of(WorkspaceId.Kind.FEATURE, "bob", "promo");
+        store.createWorkspace(id, "main", "main");
+        Files.writeString(store.checkoutOf(id).resolve("dmn/pricing.dmn"), dmn("Pricing", "7%"));
+        Files.writeString(store.checkoutOf(id).resolve("yaml/pricing.yaml"), spec("Pricing", "7%"));
+        store.commit(id, "promo", "bob");
+
+        deploys.publishDraft("pricing", id.branch(), "bob");
+        Envelope draft = pricingTopic.readBack().running.get("pricing");
+        assertEquals("v1.1.0", draft.replaces);
+        assertEquals("main", draft.baseline);
+
+        // A draft sent again keeps what the first one displaced, and its baseline.
+        deploys.redeploy("pricing", "bob");
+        Envelope again = pricingTopic.readBack().running.get("pricing");
+        assertEquals("v1.1.0", again.replaces, "carried over from draft to draft");
+        assertEquals("main", again.baseline, "a redeployed draft keeps its baseline");
+
+        // Compaction: the release's own record is gone from the topic once the draft replaced it.
+        Files.delete(root.resolve("topics/pricing/.history.jsonl"));
+        deploys.restore("pricing", "alice");
+        Envelope restored = pricingTopic.readBack().running.get("pricing");
+        assertEquals("v1.1.0", restored.release);
+        assertNull(restored.replaces, "a release replaces nothing");
+    }
+
+    @Test
+    @DisplayName("a deploy-only instance never publishes a draft, whatever is configured")
+    void deployOnlyPublishesNoDraft() {
+        properties.setAllowDraftPublish(true);
+        DeployService production = new DeployService(store, List.of(new DeployService.Application("pricing", null, pricingTopic)),
+                new TestGate(store, new TestExecutionService()), properties, true);
+        assertFalse(production.draftsAllowed());
+        assertEquals("DRAFT_PUBLISH_DISABLED",
+                assertThrows(DeployService.Refused.class, () -> production.publishDraft("pricing", "feature/bob/x", "bob")).code);
     }
 
     /** A topic that is down until told otherwise. */
@@ -210,11 +298,13 @@ class DeployServiceTest {
             }
         }
 
-        public Map<String, Envelope> readBack() {
+        public Held readBack() {
             if (!up) {
                 throw new IllegalStateException("connection refused");
             }
-            return held;
+            Held h = new Held();
+            h.running.putAll(held);
+            return h;
         }
 
         public List<Published> history() {

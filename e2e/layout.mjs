@@ -19,7 +19,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let sha;
 try {
-  sha = execFileSync('docker', ['run', '--rm', '-v', `${PROJECT}_rules-git:/git`, 'alpine/git:2.45.2', '-C', '/git/rules.git', 'rev-parse', 'v1.0.0^{commit}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  sha = execFileSync('docker', ['run', '--rm', '-v', `${PROJECT}_rules-git:/git`, 'alpine/git:2.45.2', '-c', 'safe.directory=*', '-C', '/git/rules.git', 'rev-parse', 'v1.0.0^{commit}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 } catch {
   console.log('layout: there is no v1.0.0 in the remote — run lifecycle.mjs first; it leaves what these screens show');
   process.exit(1);
@@ -53,6 +53,12 @@ const SCREENS = [
   ['prod-releases', PROD, '/releases'],
   ['prod-commit-table', PROD, `/commit/${sha}/fee`, [tab('Fee Code'), HISTORY]]
 ].filter(([name]) => !ONLY || ONLY.test(name));
+
+// The Assistant button is there only when the app has an assistant server configured (ASSISTANT_URL).
+// Opening it asks nothing, so no model has to run; without one configured its screen is skipped, said so.
+const withAssistant = await fetch(`${DEV}/api/app`).then((r) => r.json()).then((a) => !!a.assistant).catch(() => false);
+const skipped = withAssistant ? [] : SCREENS.filter(([, , , clicks = []]) => clicks.includes(ASSISTANT));
+for (const s of skipped) SCREENS.splice(SCREENS.indexOf(s), 1);
 
 // Run in the page: what is wrong with the layout in the part of the page now on screen.
 function audit() {
@@ -206,4 +212,5 @@ writeFileSync(join(OUT, 'report.json'), JSON.stringify({ report, errors }, null,
 const bad = report.filter((r) => r.issues.length);
 if (errors.length) console.log(`\nrequests and page errors:\n  ${[...new Set(errors)].join('\n  ')}`);
 console.log(`\n${report.length - bad.length} of ${report.length} screens clean${errors.length ? `; ${errors.length} errors` : ''}`);
+if (skipped.length) console.log(`not checked, the app has no assistant (set ASSISTANT_URL): ${skipped.map(([name]) => name).join(', ')}`);
 process.exit(bad.length || errors.length ? 1 : 0);

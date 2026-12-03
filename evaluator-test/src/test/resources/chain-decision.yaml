@@ -1,0 +1,12 @@
+tests:
+  - decision: Discount
+    columns: [scenario,              spend, "=> tier", "=> discount", "=> code"]
+    rows:
+           - [gold spender,          2000,  gold,      "15%",         G]
+           - [silver spender,        500,   silver,    "5%",          S]
+           - [no rule for bronze,    10,    bronze,    ~,             ~]
+
+  - decision: Discount
+    columns: [scenario,              tier,  "=> discount", "=> code"]
+    rows:
+           - [gold given directly,   gold,  "15%",         G]

@@ -20,20 +20,20 @@
           <div v-if="atCommit" class="grid grid-cols-[5.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-0.5 px-1 py-3">
             <span class="text-sm font-bold text-ink-2">Builds on</span>
             <span class="flex min-w-0 items-center gap-2">
-              <LineBullet :line="landsIn" :main-branch="app.info.mainBranch" size="sm" :title="lineName(landsIn, app.info.mainBranch)" />
-              <span class="min-w-0 font-semibold">“{{ plainMessage(atCommit.message.split('\n')[0], app.info.mainBranch) }}”</span>
+              <LineBullet :line="landsIn" :main-branch="app.info.mainBranch" size="sm" :title="landsIn" />
+              <span class="min-w-0 font-semibold">“{{ plainMessage(atCommit.message.split('\n')[0]) }}”</span>
             </span>
-            <span class="col-start-2 text-sm text-ink-2">one commit on {{ branchName(atCommit.lane, app.info.mainBranch) }}, not its newest · merges into {{ lineName(landsIn, app.info.mainBranch) }}</span>
-            <span class="col-start-2 text-xs text-ink-3">{{ atCommit.author }}, {{ whenText(atCommit.when) }} · <span class="mono">{{ atCommit.sha.slice(0, 7) }}</span></span>
+            <span class="col-start-2 text-sm text-ink-2">one commit on {{ atCommit.lane }}, not its newest · merges into {{ landsIn }}</span>
+            <span class="col-start-2 text-xs text-ink-3">{{ atCommit.author }}, {{ whenText(atCommit.when) }} · <span class="mono">{{ shortSha(atCommit.sha) }}</span></span>
           </div>
           <div v-else-if="picked" class="grid grid-cols-[5.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-0.5 px-1 py-3">
             <span class="text-sm font-bold text-ink-2">Builds on</span>
             <span class="flex min-w-0 items-center gap-2">
-              <LineBullet :line="pickedLine" :main-branch="app.info.mainBranch" size="sm" :title="lineName(pickedLine, app.info.mainBranch)" />
+              <LineBullet :line="pickedLine" :main-branch="app.info.mainBranch" size="sm" :title="pickedLine" />
               <span class="min-w-0 font-semibold">{{ picked.ref }}</span>
             </span>
             <span class="col-start-2 text-sm text-ink-2">{{ landsText(picked) }}</span>
-            <span class="col-start-2 text-xs text-ink-3">newest: “{{ plainMessage(picked.message, app.info.mainBranch) }}” — {{ picked.by }}{{ picked.savedOn ? ` on ${picked.savedOn}` : '' }}, {{ whenText(picked.when) }}</span>
+            <span class="col-start-2 text-xs text-ink-3">newest: “{{ plainMessage(picked.message) }}” — {{ picked.by }}{{ picked.savedOn ? ` on ${picked.savedOn}` : '' }}, {{ whenText(picked.when) }}</span>
           </div>
           <div v-else class="grid grid-cols-[5.5rem_minmax(0,1fr)] items-baseline gap-x-4 px-1 py-3">
             <span class="text-sm font-bold text-ink-2">Builds on</span>
@@ -70,8 +70,9 @@ import BranchGraph from '../components/BranchGraph.vue';
 import LineBullet from '../components/LineBullet.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
+import { shortSha } from '../lib/names';
 import { useStickyFit } from '../lib/stickyFit';
-import { app, branchName, branchSlug, lineName, plainMessage, spacePath, startLineOf, whenText } from '../store';
+import { app, branchSlug, plainMessage, spacePath, startLineOf, whenText } from '../store';
 
 /* One screen: choose what the work space builds on (each at its newest commit, fetched first) and name it. */
 const route = useRoute();
@@ -109,8 +110,8 @@ const ghostText = computed(() => {
   if (!from.value) return '';
   const who = name.value.trim() ? `“${name.value.trim()}”` : 'Your new work space';
   return on.value
-    ? `${who} starts here, from the picked commit on ${branchName(on.value, app.info.mainBranch)}`
-    : `${who} starts here, from the newest commit of ${branchName(from.value, app.info.mainBranch)}`;
+    ? `${who} starts here, from the picked commit on ${on.value}`
+    : `${who} starts here, from the newest commit of ${from.value}`;
 });
 // Any wording becomes a branch name: lower case, words joined by dashes, nothing git would refuse.
 const slug = computed(() => branchSlug(name.value));
@@ -118,7 +119,7 @@ const valid = computed(() => slug.value.length > 0);
 // A fix to a release stays a fix: building on a hotfix work space makes another hotfix.
 const kind = computed(() => ((on.value || from.value).startsWith('hotfix/') ? 'hotfix' : 'feature'));
 const branch = computed(() => `${kind.value}/${app.info.user}/${slug.value || '…'}`);
-const landsText = (b) => (b.kind === 'SPACE' ? `someone’s work in progress, merging into ${lineName(b.targetLine, app.info.mainBranch)}` : b.kind === 'MAIN' ? 'new work, released in the next release' : `a fix to what this release runs, merged into newer branches and ${app.info.mainBranch}`);
+const landsText = (b) => (b.kind === 'SPACE' ? `someone’s work in progress, merging into ${b.targetLine || app.info.mainBranch}` : b.kind === 'MAIN' ? 'new work, released in the next release' : `a fix to what this release runs, merged into newer branches and ${app.info.mainBranch}`);
 
 onMounted(async () => {
   try {
@@ -133,7 +134,7 @@ async function create() {
   busy.value = true;
   try {
     const created = await api.createSpace(slug.value, from.value, on.value || null);
-    app.say(`Started the work space ${created.name} on ${on.value ? `commit ${from.value.slice(0, 7)} of ${branchName(on.value, app.info.mainBranch)}` : branchName(from.value, app.info.mainBranch)}.`, 'clean');
+    app.say(`Started the work space ${created.name} on ${on.value ? `commit ${shortSha(from.value)} of ${on.value}` : from.value}.`, 'clean');
     router.push(spacePath(created.id));
   } catch (e) {
     app.say(`No work space was started: ${e.message}`, 'needs');

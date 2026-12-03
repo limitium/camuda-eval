@@ -36,13 +36,13 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean, "compatible edits must not conflict");
-        assertNotNull(result.mergedXml);
+        assertNotNull(result.merged());
 
         // Both edits are present in the merged document.
-        DmnDiff againstOurs = DmnDiffer.diff(ours, result.mergedXml);
+        DmnDiff againstOurs = DmnDiffer.diff(ours, result.merged());
         assertEquals(1, againstOurs.summary.rulesChanged, "their edit was applied on top of ours");
 
-        DecisionTableReader.Table merged = onlyTable(result.mergedXml);
+        DecisionTableReader.Table merged = onlyTable(result.merged());
         assertEquals("\"TINY\"", merged.rules.get(0).outputEntries.get(0), "our edit survived");
         assertEquals("\"HUGE\"", merged.rules.get(1).outputEntries.get(0), "their edit survived");
     }
@@ -56,8 +56,8 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean);
-        assertEquals(1, result.rulesAdded);
-        assertEquals(3, onlyTable(result.mergedXml).rules.size());
+        assertEquals(2, result.rulesAdded, "one added on each side, both counted");
+        assertEquals(3, onlyTable(result.merged()).rules.size());
     }
 
     // --- conflicts are one cell wide ------------------------------------------------------------
@@ -114,7 +114,7 @@ class DmnMergerTest {
         MergeResult result = DmnMerger.merge(base, ours, theirs, resolutions);
 
         assertTrue(result.clean);
-        DecisionTableReader.Table merged = onlyTable(result.mergedXml);
+        DecisionTableReader.Table merged = onlyTable(result.merged());
         assertEquals("\"SMALL\"", merged.rules.get(0).outputEntries.get(0), "we chose theirs");
         assertEquals("\"HUGE\"", merged.rules.get(1).outputEntries.get(0),
                 "the uncontested edit is not lost by resolving the contested one");
@@ -127,7 +127,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, same, same);
         assertTrue(result.clean, "the same change made twice is not a conflict");
-        assertEquals("\"TINY\"", onlyTable(result.mergedXml).rules.get(0).outputEntries.get(0));
+        assertEquals("\"TINY\"", onlyTable(result.merged()).rules.get(0).outputEntries.get(0));
     }
 
     // --- structural conflicts ---------------------------------------------------------------------
@@ -153,7 +153,7 @@ class DmnMergerTest {
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean);
         assertEquals(1, result.rulesRemoved);
-        assertEquals(1, onlyTable(result.mergedXml).rules.size());
+        assertEquals(1, onlyTable(result.merged()).rules.size());
     }
 
     @Test
@@ -175,7 +175,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean);
-        assertEquals("FIRST", onlyTable(result.mergedXml).hitPolicy);
+        assertEquals("FIRST", onlyTable(result.merged()).hitPolicy);
     }
 
     @Test
@@ -189,7 +189,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean, String.valueOf(result.conflicts));
-        DecisionTableReader.Table merged = DecisionTableReader.read(result.mergedXml).values().iterator().next();
+        DecisionTableReader.Table merged = DecisionTableReader.read(result.merged()).values().iterator().next();
         assertEquals(3, merged.inputs.size());
         assertEquals(java.util.Arrays.asList("< 10", "\"EU\"", "\"WEB\""), merged.rules.get(0).inputEntries);
     }
@@ -260,7 +260,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, added, added);
         assertTrue(result.clean);
-        assertEquals(2, onlyTable(result.mergedXml).rules.size(), "not duplicated");
+        assertEquals(2, onlyTable(result.merged()).rules.size(), "not duplicated");
     }
 
     @Test
@@ -306,7 +306,7 @@ class DmnMergerTest {
         MergeResult result = DmnMerger.merge(base, base, theirs);
         assertTrue(result.clean, "adding a decision is a clean change: " + kinds(result));
 
-        Map<String, DecisionTableReader.Table> tables = DecisionTableReader.read(result.mergedXml);
+        Map<String, DecisionTableReader.Table> tables = DecisionTableReader.read(result.merged());
         assertEquals(2, tables.size());
         assertTrue(tables.containsKey("Fees"), "their new decision was carried across");
         assertEquals(1, tables.get("Fees").rules.size());
@@ -323,7 +323,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, base, theirs);
         assertTrue(result.clean, kinds(result));
-        Map<String, DecisionTableReader.Table> tables = DecisionTableReader.read(result.mergedXml);
+        Map<String, DecisionTableReader.Table> tables = DecisionTableReader.read(result.merged());
         assertEquals(1, tables.size(), "their deletion applied");
         assertTrue(tables.containsKey("Pricing"));
     }
@@ -384,7 +384,7 @@ class DmnMergerTest {
 
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean, "same inputs means same rule; only the payload moved");
-        assertEquals("\"CHANGED\"", onlyTable(result.mergedXml).rules.get(0).outputEntries.get(0));
+        assertEquals("\"CHANGED\"", onlyTable(result.merged()).rules.get(0).outputEntries.get(0));
     }
 
     // --- output sanity -----------------------------------------------------------------------------
@@ -399,7 +399,7 @@ class DmnMergerTest {
         MergeResult result = DmnMerger.merge(base, ours, theirs);
         assertTrue(result.clean, kinds(result));
 
-        DecisionTableReader.Table merged = onlyTable(result.mergedXml);
+        DecisionTableReader.Table merged = onlyTable(result.merged());
         assertTrue(merged.tabular);
         assertEquals(2, merged.rules.size());
         assertEquals(1, merged.inputs.size());
@@ -413,7 +413,7 @@ class DmnMergerTest {
         MergeResult result = DmnMerger.merge(xml, xml, xml);
         assertTrue(result.clean);
         assertEquals(0, result.cellsTakenFromTheirs);
-        assertTrue(DmnDiffer.diff(xml, result.mergedXml).identical);
+        assertTrue(DmnDiffer.diff(xml, result.merged()).identical);
     }
 
     // --- every conflict is reported, and each carries its provenance --------------------------------

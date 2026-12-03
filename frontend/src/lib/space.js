@@ -24,6 +24,11 @@ function rememberVerdict(head, passed) {
   }
 }
 
+// Reads overlap (a screen opens the space while a save refreshes it): only the newest one may write
+// what is shown. An older one, once it answers, waits for the newest instead.
+let reads = 0;
+let newest = null;
+
 export const space = reactive({
   id: null,
   info: null,
@@ -31,40 +36,29 @@ export const space = reactive({
   changes: [], // [{ path, change }]
   loading: false,
   missing: false,
+  // Why the last read failed (cleared by the next one that works): what is shown may be out of date.
+  error: null,
   // The last commit's own tests: the evidence for "Test" once nothing uncommitted is left to test.
   savedVerdict: null, // { head, passed }
 
-  async open(id) {
+  /** Opens a space (or the shared folder, for null) and reads it; rejects when it cannot be read. */
+  open(id) {
     if (this.id !== id) {
       this.id = id;
       this.info = null;
       this.files = [];
       this.changes = [];
       this.missing = false;
+      this.error = null;
     }
-    await this.refresh();
+    return this.refresh();
   },
 
-  async refresh() {
-    this.loading = true;
-    try {
-      if (this.id) {
-        const all = await api.spaces();
-        this.info = all.find((s) => s.id === this.id) || null;
-        this.missing = !this.info;
-        if (this.missing) return;
-        const [files, changes] = await Promise.all([api.files(this.id), api.changes(this.id)]);
-        this.files = files;
-        this.changes = changes;
-        this.checkSaved();
-      } else {
-        this.info = null;
-        this.files = await api.files(null);
-        this.changes = [];
-      }
-    } finally {
-      this.loading = false;
-    }
+  /** Reads the open space again; rejects when it cannot be read, and says why in `error`. */
+  refresh() {
+    const read = readSpace(this, ++reads, this.id);
+    newest = read;
+    return read;
   },
 
   /** Records the last commit's tests as known (just committed from files whose tests all passed). */
@@ -167,3 +161,34 @@ export const space = reactive({
     return this.tryAvailable ? 'try' : 'land';
   }
 });
+
+/*
+ * One read of the open space. What it found is written only if no newer read started meanwhile;
+ * otherwise it hands over to the newest, so whoever waits on it goes on with the newest state.
+ */
+async function readSpace(s, token, id) {
+  const superseded = () => token !== reads;
+  s.loading = true;
+  try {
+    let found;
+    if (id) {
+      const info = (await api.spaces()).find((x) => x.id === id) || null;
+      if (superseded()) return newest;
+      const [files, changes] = info ? await Promise.all([api.files(id), api.changes(id)]) : [[], []];
+      if (superseded()) return newest;
+      found = { info, missing: !info, files, changes };
+    } else {
+      const files = await api.files(null);
+      if (superseded()) return newest;
+      found = { info: null, missing: false, files, changes: [] };
+    }
+    Object.assign(s, found, { error: null });
+    s.checkSaved();
+  } catch (error) {
+    if (superseded()) return newest;
+    s.error = error.message;
+    throw error;
+  } finally {
+    if (!superseded()) s.loading = false;
+  }
+}

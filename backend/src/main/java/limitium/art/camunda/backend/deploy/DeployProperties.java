@@ -33,6 +33,11 @@ public class DeployProperties {
     private boolean allowDraftPublish = false;
     /** A deploy refuses to start while any domain's tests fail at the version being deployed. */
     private boolean requireTests = true;
+    /**
+     * How long listing the applications may take in all: each topic is read at once, and one that has
+     * not answered by then is shown as not read rather than holding up the others.
+     */
+    private int overviewDeadlineSeconds = 20;
     private Map<String, Application> applications = new LinkedHashMap<>();
 
     public static class Application {
@@ -130,6 +135,14 @@ public class DeployProperties {
 
     public void setRequireTests(boolean requireTests) {
         this.requireTests = requireTests;
+    }
+
+    public int getOverviewDeadlineSeconds() {
+        return overviewDeadlineSeconds;
+    }
+
+    public void setOverviewDeadlineSeconds(int overviewDeadlineSeconds) {
+        this.overviewDeadlineSeconds = overviewDeadlineSeconds;
     }
 
     public Map<String, Application> getApplications() {

@@ -22,7 +22,7 @@ import java.util.Set;
  */
 public final class DmnDiffer {
 
-    /** A cell that matches anything. Empty, "-" and quoted "-" all mean this. */
+    /** A cell that matches anything. Empty and a bare "-" both mean this; a quoted "-" is a string. */
     public static final String WILDCARD = "-";
 
     /**
@@ -102,8 +102,10 @@ public final class DmnDiffer {
             summary.hitPolicyChanged = true;
         }
 
+        // A decision that is not a table still gives one result, and a literal expression has its
+        // text: both are compared, or an edited expression would read as identical.
         Alignment inputs = alignColumns(left.inputs, right.inputs, false);
-        Alignment outputs = alignColumns(left.outputs, right.outputs, true);
+        Alignment outputs = alignColumns(left.results(), right.results(), true);
         countColumns(inputs.columns, summary);
         countColumns(outputs.columns, summary);
 
@@ -111,6 +113,7 @@ public final class DmnDiffer {
 
         boolean changed = hitPolicyChanged
                 || !equalsNormalized(left.decisionName, right.decisionName)
+                || !equalsNormalized(left.expression, right.expression)
                 || hasChange(inputs.columns)
                 || hasChange(outputs.columns);
         if (!changed) {
@@ -124,29 +127,32 @@ public final class DmnDiffer {
 
         return new DecisionDiff(left.decisionId, left.decisionName, right.decisionName,
                 changed ? ChangeType.CHANGED : ChangeType.UNCHANGED, nonTabular,
-                left.hitPolicy, right.hitPolicy, inputs.columns, outputs.columns, rules);
+                left.hitPolicy, right.hitPolicy, inputs.columns, outputs.columns, rules,
+                left.expression, right.expression);
     }
 
     private static DecisionDiff removedDecision(DecisionTableReader.Table table) {
         Alignment inputs = alignColumns(table.inputs, emptyColumns(), false);
-        Alignment outputs = alignColumns(table.outputs, emptyColumns(), true);
+        Alignment outputs = alignColumns(table.results(), emptyColumns(), true);
         List<RuleDiff> rules = new ArrayList<RuleDiff>();
         for (int i = 0; i < table.rules.size(); i++) {
             rules.add(buildRuleDiff(table.rules.get(i), null, i, -1, inputs, outputs, ChangeType.REMOVED, null));
         }
         return new DecisionDiff(table.decisionId, table.decisionName, null, ChangeType.REMOVED,
-                !table.tabular, table.hitPolicy, null, inputs.columns, outputs.columns, rules);
+                !table.tabular, table.hitPolicy, null, inputs.columns, outputs.columns, rules,
+                table.expression, null);
     }
 
     private static DecisionDiff addedDecision(DecisionTableReader.Table table) {
         Alignment inputs = alignColumns(emptyColumns(), table.inputs, false);
-        Alignment outputs = alignColumns(emptyColumns(), table.outputs, true);
+        Alignment outputs = alignColumns(emptyColumns(), table.results(), true);
         List<RuleDiff> rules = new ArrayList<RuleDiff>();
         for (int i = 0; i < table.rules.size(); i++) {
             rules.add(buildRuleDiff(null, table.rules.get(i), -1, i, inputs, outputs, ChangeType.ADDED, null));
         }
         return new DecisionDiff(table.decisionId, null, table.decisionName, ChangeType.ADDED,
-                !table.tabular, null, table.hitPolicy, inputs.columns, outputs.columns, rules);
+                !table.tabular, null, table.hitPolicy, inputs.columns, outputs.columns, rules,
+                null, table.expression);
     }
 
     private static List<DecisionTableReader.Column> emptyColumns() {
@@ -174,8 +180,6 @@ public final class DmnDiffer {
         int[] leftMatch = matchColumns(left, right, output);
         int[] rightMatch = invert(leftMatch, right.size());
         List<int[]> order = mergeOrder(leftMatch, rightMatch, left.size(), right.size());
-        int[] leftRank = ranks(leftMatch);
-        int[] rightRank = ranks(rightMatch);
 
         List<ColumnDiff> columns = new ArrayList<ColumnDiff>();
         int[] leftToMerged = filled(left.size());
@@ -219,10 +223,15 @@ public final class DmnDiffer {
     /**
      * Matches columns by id, then by the semantic key, then by label. For an output the semantic key
      * is the variable name, which survives edits far better than the generated id.
+     *
+     * <p>{@link DmnMerger} pairs columns with this too, so a merge treats as one column exactly what
+     * the diff the person looked at showed as one column.
+     *
+     * @return for each left column, the index of its right column, or -1
      */
-    private static int[] matchColumns(List<DecisionTableReader.Column> left,
-                                      List<DecisionTableReader.Column> right,
-                                      boolean output) {
+    static int[] matchColumns(List<DecisionTableReader.Column> left,
+                              List<DecisionTableReader.Column> right,
+                              boolean output) {
         int[] leftMatch = filled(left.size());
         boolean[] rightTaken = new boolean[right.size()];
 
@@ -581,21 +590,56 @@ public final class DmnDiffer {
     // --- shared helpers ---------------------------------------------------------------------
 
     /**
-     * Folds a cell to its meaning: empty, "-" and quoted "-" are all the wildcard, whitespace runs
-     * collapse, and a trailing semicolon is noise. Without this, cosmetic edits read as changes.
+     * Folds a cell to its meaning: empty and a bare "-" are the wildcard, whitespace runs between
+     * values collapse, and a trailing semicolon is noise. Without this, cosmetic edits read as changes.
+     *
+     * <p>String literals are content and are left exactly as written: {@code "-"} in quotes is the
+     * string containing a dash, not the wildcard, and {@code "New  York"} is not {@code "New York"}.
      */
     static String normalize(String entry) {
         if (entry == null) {
             return WILDCARD;
         }
-        String value = entry.trim().replaceAll("\\s+", " ");
+        String value = collapseOutsideStrings(entry.trim());
         if (value.endsWith(";")) {
             value = value.substring(0, value.length() - 1).trim();
         }
-        if (value.isEmpty() || WILDCARD.equals(value) || "\"-\"".equals(value)) {
+        if (value.isEmpty() || WILDCARD.equals(value)) {
             return WILDCARD;
         }
         return value;
+    }
+
+    /** Whitespace runs become one space, except inside a FEEL string literal ({@code "..."}, with {@code \"} escapes). */
+    private static String collapseOutsideStrings(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        boolean inString = false;
+        boolean pendingSpace = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                out.append(c);
+                if (c == '\\' && i + 1 < text.length()) {
+                    out.append(text.charAt(++i));
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (Character.isWhitespace(c)) {
+                pendingSpace = true;
+                continue;
+            }
+            if (pendingSpace) {
+                out.append(' ');
+                pendingSpace = false;
+            }
+            out.append(c);
+            if (c == '"') {
+                inString = true;
+            }
+        }
+        return out.toString();
     }
 
     private static boolean equalsNormalized(String left, String right) {

@@ -39,13 +39,8 @@ frontend/node_modules
 /data/
 /backend/data/
 
-# Built frontend copied into the backend by copyFrontendToResources
-/backend/src/main/resources/static/
-
-# Impeccable: keep the design record (design.json, surfaces, decisions), not session artefacts
-/.impeccable/review/
-/.impeccable/questions/
-/.impeccable/hook.cache.json
+# Impeccable design-tool state: local only (the design itself is DESIGN.md)
+/.impeccable/
 
 # e2e run: dependencies and screenshots
 e2e/node_modules

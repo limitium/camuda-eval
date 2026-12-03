@@ -1,4 +1,5 @@
 import { onBeforeUnmount, reactive, watchEffect } from 'vue';
+import { app } from '../store';
 
 /*
  * The bottom bar: what just happened on the left, the one next action on the right. A screen
@@ -16,12 +17,20 @@ export const bar = reactive({
     return [this.primary, ...this.secondary].filter((a) => a && !a.disabled && !a.busy);
   },
 
-  /** Presses a button: the same run as a click, busy for as long as it takes, one at a time. */
+  /**
+   * Presses a button: the same run as a click, busy for as long as it takes, one at a time. A failure
+   * the action did not report itself is said in the transcript. Returns the failure, or null.
+   */
   async press(action) {
-    if (!action || this.running) return;
+    if (!action) return null;
+    if (this.running) return new Error(`${this.running.label} is still running`);
     this.running = action;
     try {
       await action.run();
+      return null;
+    } catch (error) {
+      app.say(`${action.label} failed: ${error.message}`, 'needs');
+      return error;
     } finally {
       this.running = null;
     }

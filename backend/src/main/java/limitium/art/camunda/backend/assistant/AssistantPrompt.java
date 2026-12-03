@@ -36,7 +36,9 @@ public class AssistantPrompt {
 
     /** @param overrides a folder whose files replace the built-in ones of the same name; null for none */
     public AssistantPrompt(String overrides) {
-        this.overrides = overrides == null || overrides.isBlank() ? null : java.nio.file.Paths.get(overrides);
+        // Absolute and normalised once, as every file under it is: a relative folder (./x) is then
+        // compared like for like instead of never matching.
+        this.overrides = overrides == null || overrides.isBlank() ? null : java.nio.file.Paths.get(overrides).toAbsolutePath().normalize();
     }
 
     private static final int MAX_RULES = 80;

@@ -35,8 +35,9 @@ function begin(name) {
 }
 
 // --- the outside world: the remote repository and the brokers ---------------------------------------
+// The remote belongs to the service's own user; git run as root here reads it only when told it may.
 function remoteGit(...args) {
-  return execFileSync('docker', ['run', '--rm', '-v', `${PROJECT}_rules-git:/git`, 'alpine/git:2.45.2', '-C', '/git/rules.git', ...args], { encoding: 'utf8' }).trim();
+  return execFileSync('docker', ['run', '--rm', '-v', `${PROJECT}_rules-git:/git`, 'alpine/git:2.45.2', '-c', 'safe.directory=*', '-C', '/git/rules.git', ...args], { encoding: 'utf8' }).trim();
 }
 function topic(tier, name) {
   // A console consumer is a JVM of its own: on a busy machine it can start slower than it waits, so
@@ -377,8 +378,9 @@ try {
   h = await historyText(prod);
   check('read only on prod, the cell’s history is the same: alice’s commit, then the first', /alice/.test(h) && /"UK-STAMP"\s*→\s*"UK-SDRT"/.test(h) && /initialise rule repository/.test(h) && !/Not committed/.test(h), h);
   await shot(prod, 'prod-history');
-  const refused = await fetch(`${PROD}/api/workspaces`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'x', baseline: 'main' }) });
-  check('prod refuses to start a work space', refused.status === 403, refused.status);
+  const refused = await fetch(`${PROD}/api/workspaces`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-By': 'camunda-eval' }, body: JSON.stringify({ name: 'x', baseline: 'main' }) });
+  const why = await refused.json().catch(() => ({}));
+  check('prod refuses to start a work space (deploy only, not the CSRF check)', refused.status === 403 && why.code === 'DEPLOY_ONLY', `${refused.status} ${why.code}`);
 } catch (e) {
   check(`no step broke off (${e.message.split('\n')[0]})`, false, e.stack);
   await shot(dev, 'broke-dev').catch(() => {});

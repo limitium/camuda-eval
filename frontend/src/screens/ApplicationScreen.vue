@@ -17,7 +17,7 @@
         <p v-if="!domain.version" class="meta">Nothing has been deployed to {{ domain.name }} yet.</p>
         <template v-else>
           <div v-if="domain.version.release" class="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <LineBullet v-if="runsOn" :line="runsOn" :main-branch="app.info.mainBranch" :title="lineName(runsOn, app.info.mainBranch)" />
+            <LineBullet v-if="runsOn" :line="runsOn" :main-branch="app.info.mainBranch" :title="runsOn" />
             <span class="text-lg leading-none"><span class="tag">{{ domain.version.release }}</span></span>
             <span class="font-semibold">{{ domain.version.line }}</span>
             <span class="state" :class="domain.inStep && !domain.problems?.length ? 'state-clean' : 'state-needs'">{{ domain.inStep && !domain.problems?.length ? 'running' : 'problem' }}</span>
@@ -27,15 +27,15 @@
           <!-- A draft runs: loud through the state word and one amber rule, not a box. -->
           <div v-else class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-live px-1 pt-3">
             <span class="state state-live text-md font-bold">draft live</span>
-            <LineBullet v-if="runsOn" :line="runsOn" :main-branch="app.info.mainBranch" size="sm" :title="lineName(runsOn, app.info.mainBranch)" />
-            <span class="font-semibold">{{ branchName(domain.version.workspace, app.info.mainBranch) }}, built on {{ builtOn }}</span>
+            <LineBullet v-if="runsOn" :line="runsOn" :main-branch="app.info.mainBranch" size="sm" :title="runsOn" />
+            <span class="font-semibold">{{ domain.version.workspace }}, built on {{ builtOn }}</span>
             <span class="meta">deployed by {{ domain.version.publishedBy }} {{ whenText(domain.version.publishedAt) }}</span>
             <span v-if="!domain.inStep" class="state state-needs">its files run different commits — redeploy</span>
           </div>
           <div class="rows">
             <router-link v-for="f in domain.running" :key="f.name" :to="`/commit/${f.commit}/${f.name}`" class="group flex min-h-12 items-center gap-3.5 px-1 py-3 no-underline hover:bg-hover">
               <span class="min-w-40 text-lg font-semibold">{{ f.name }}</span>
-              <span class="font-mono text-xs text-ink-3">{{ f.commit.slice(0, 7) }}</span>
+              <span class="font-mono text-xs text-ink-3">{{ shortSha(f.commit) }}</span>
               <span class="ml-auto inline-flex items-center gap-0.5 text-sm text-ink-2 group-hover:text-ink">Look and try <ChevronRight :size="16" :stroke-width="1.75" aria-hidden="true" /></span>
             </router-link>
           </div>
@@ -83,17 +83,17 @@
             <span class="text-xs text-ink-3 tabular-nums max-md:col-span-2">{{ whenText(h.at) }}</span>
             <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <template v-if="h.release">
-                <LineBullet v-if="lineOfTag(h.release)" class="self-center" :line="lineOfTag(h.release)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOfTag(h.release), app.info.mainBranch)" />
+                <LineBullet v-if="lineOfTag(h.release)" class="self-center" :line="lineOfTag(h.release)" :main-branch="app.info.mainBranch" size="sm" :title="lineOfTag(h.release)" />
                 <span class="tag">{{ h.release }}</span>
               </template>
-              <span v-else-if="h.workspace" class="state state-live">Draft {{ branchName(h.workspace, app.info.mainBranch) }}</span>
+              <span v-else-if="h.workspace" class="state state-live">Draft {{ h.workspace }}</span>
               <span v-else class="state state-quiet">stopped</span>
             </span>
             <span class="min-w-0 text-sm">
               <span class="font-semibold">{{ h.by || '' }}</span>
               <span class="block truncate text-xs text-ink-3">{{ h.files.join(', ') }}{{ h.stopped.length ? ` · stopped ${h.stopped.join(', ')}` : '' }}</span>
             </span>
-            <router-link v-if="h.commit" :to="`/commit/${h.commit}`" class="justify-self-end font-mono text-xs text-ink-2 hover:text-ink max-md:row-start-2 max-md:col-start-2">{{ h.commit.slice(0, 7) }}</router-link>
+            <router-link v-if="h.commit" :to="`/commit/${h.commit}`" class="justify-self-end font-mono text-xs text-ink-2 hover:text-ink max-md:row-start-2 max-md:col-start-2">{{ shortSha(h.commit) }}</router-link>
           </li>
         </ol>
         <button v-if="domain.history?.length > 8 && !showAll" type="button" class="btn btn-quiet btn-small justify-self-start" @click="showAll = true">Show all {{ domain.history.length }}</button>
@@ -112,7 +112,9 @@ import TestReport from '../components/TestReport.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { testsText, useAssistant } from '../lib/assistant';
-import { app, branchName, branchSlug, lineName, spacePath, whenText } from '../store';
+import { shortSha, stampedName } from '../lib/names';
+import { lineOfDeployed, lineOfTag } from '../lib/routes';
+import { app, branchSlug, spacePath, whenText } from '../store';
 
 /*
  * One application: what it runs — to look at and try, or to start a work space from — deploying
@@ -132,36 +134,22 @@ const outcome = ref(null);
 const busy = ref(false);
 const starting = ref(false);
 const showAll = ref(false);
-const stamp = new Date().toISOString().slice(5, 10).replace('-', '');
-const spaceName = ref(`${name}-${stamp}`);
+const spaceName = ref(stampedName(name, false));
 const slug = computed(() => branchSlug(spaceName.value));
 const validName = computed(() => slug.value.length > 0);
 
 const builtOn = computed(() => {
   const b = domain.value?.version?.baseline;
-  return !b ? 'an unknown starting point' : /^v\d/.test(b) ? b : lineName(b, app.info.mainBranch);
+  return b || 'an unknown starting point';
 });
-
-// release/M.m for a tag vM.m.p.
-const lineOfTag = (tag) => {
-  const m = /^v(\d+)\.(\d+)/.exec(tag || '');
-  return m ? `release/${m[1]}.${m[2]}` : null;
-};
 
 // The branch what runs belongs to: a release tag's own release branch; a draft's, the branch it merges into.
-const runsOn = computed(() => {
-  const v = domain.value?.version;
-  if (!v) return null;
-  if (v.line) return v.line;
-  if (v.release) return lineOfTag(v.release);
-  if (/^hotfix\//.test(v.workspace || '')) return lineOfTag(v.baseline);
-  if (/^release\//.test(v.baseline || '')) return v.baseline;
-  return app.info.mainBranch;
-});
+const runsOn = computed(() => lineOfDeployed(domain.value?.version, app.info.mainBranch));
 
 async function load() {
   try {
     domain.value = await api.application(name);
+    error.value = null;
   } catch (e) {
     error.value = e.status === 404 ? `This instance controls no application called ${name}.` : e.message;
   }
@@ -178,19 +166,24 @@ async function loadVersions() {
   }
 }
 
+// The tests at the chosen tag, as soon as it is chosen; only the newest choice's answer is shown.
+let checks = 0;
 watch(version, async (v) => {
+  const check = ++checks;
   report.value = null;
   testError.value = null;
-  outcome.value = null;
+  testing.value = false;
+  // Unchosen by a deploy: what came of the deploy stays in view until another tag is chosen.
   if (!v) return;
+  outcome.value = null;
   testing.value = true;
   try {
     const r = await api.commitTests(v);
-    if (version.value === v) report.value = r;
+    if (check === checks) report.value = r;
   } catch (e) {
-    testError.value = e.message;
+    if (check === checks) testError.value = e.message;
   } finally {
-    testing.value = false;
+    if (check === checks) testing.value = false;
   }
 });
 
@@ -231,6 +224,7 @@ async function act(call, said) {
 }
 
 // A fix to the version that runs, or more work on the draft that runs: always from exactly what runs.
+// Returns the work space started, or null when none was.
 async function startSpace() {
   const v = domain.value.version;
   const baseline = v.release || v.workspace || v.commit;
@@ -238,9 +232,11 @@ async function startSpace() {
   try {
     const created = await api.createSpace(slug.value, baseline);
     app.say(`Started the work space ${created.name} from what ${name} runs.`, 'clean');
-    router.push(spacePath(created.id));
+    await router.push(spacePath(created.id));
+    return created;
   } catch (e) {
     app.say(`No work space was started: ${e.message}`, 'needs');
+    return null;
   } finally {
     starting.value = false;
   }
@@ -305,8 +301,9 @@ useAssistant(() => {
   },
   async start_work_space(p) {
     spaceName.value = p.name;
-    await startSpace();
-    if (route.path.startsWith('/applications/')) throw new Error('no work space was started — the bar below says why');
+    const created = await startSpace();
+    if (!created) throw new Error('no work space was started — the bar below says why');
+    return `${created.name} is started`;
   }
 });
 

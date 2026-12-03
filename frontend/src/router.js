@@ -1,20 +1,22 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { app } from './store';
 import ApplicationsScreen from './screens/ApplicationsScreen.vue';
-import ApplicationScreen from './screens/ApplicationScreen.vue';
-import WorkScreen from './screens/WorkScreen.vue';
-import NewWorkScreen from './screens/NewWorkScreen.vue';
-import SpaceScreen from './screens/SpaceScreen.vue';
-import TableScreen from './screens/TableScreen.vue';
-import TestScreen from './screens/TestScreen.vue';
-import SaveVersionScreen from './screens/SaveVersionScreen.vue';
-import TryScreen from './screens/TryScreen.vue';
-import LandScreen from './screens/LandScreen.vue';
-import TidyScreen from './screens/TidyScreen.vue';
-import RunningTableScreen from './screens/RunningTableScreen.vue';
-import CommitScreen from './screens/CommitScreen.vue';
-import ReleasesScreen from './screens/ReleasesScreen.vue';
-import PullScreen from './screens/PullScreen.vue';
+
+// The landing screen comes with the app; every other screen is loaded the first time it is opened.
+const ApplicationScreen = () => import('./screens/ApplicationScreen.vue');
+const WorkScreen = () => import('./screens/WorkScreen.vue');
+const NewWorkScreen = () => import('./screens/NewWorkScreen.vue');
+const SpaceScreen = () => import('./screens/SpaceScreen.vue');
+const TableScreen = () => import('./screens/TableScreen.vue');
+const TestScreen = () => import('./screens/TestScreen.vue');
+const SaveVersionScreen = () => import('./screens/SaveVersionScreen.vue');
+const TryScreen = () => import('./screens/TryScreen.vue');
+const LandScreen = () => import('./screens/LandScreen.vue');
+const TidyScreen = () => import('./screens/TidyScreen.vue');
+const RunningTableScreen = () => import('./screens/RunningTableScreen.vue');
+const CommitScreen = () => import('./screens/CommitScreen.vue');
+const ReleasesScreen = () => import('./screens/ReleasesScreen.vue');
+const PullScreen = () => import('./screens/PullScreen.vue');
 
 const SPACE = '/space/:kind/:owner/:name';
 // The same screens serve the shared folder when this instance keeps no version history.
@@ -41,8 +43,6 @@ const routes = [
   { path: `${SPACE}/pull`, component: PullScreen, meta: { space: true, step: 'edit' } },
   { path: `${SPACE}/refresh`, component: PullScreen, meta: { space: true, step: 'edit', refresh: true } },
   ...spaceRoutes(FLAT, true),
-  { path: '/running', redirect: '/' },
-  { path: '/running/:name', redirect: '/' },
   // Any commit, opened; what runs opens here too, since a deploy names its commit.
   // A commit belongs to no zone of its own: it stays under whichever one it was opened from.
   { path: '/commit/:sha', component: CommitScreen, meta: { zone: 'inherit' } },

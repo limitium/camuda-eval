@@ -13,12 +13,24 @@ public class DecisionDiff {
     public final String leftHitPolicy;
     public final String rightHitPolicy;
     public final List<ColumnDiff> inputs;
+    /** A table's result columns; for a decision that is not a table, the one result it gives. */
     public final List<ColumnDiff> outputs;
     public final List<RuleDiff> rules;
+    /** A literal-expression decision's text on each side; null for a table or a side without the decision. */
+    public final String leftExpression;
+    public final String rightExpression;
 
     public DecisionDiff(String id, String leftName, String rightName, ChangeType change, boolean nonTabular,
                         String leftHitPolicy, String rightHitPolicy,
                         List<ColumnDiff> inputs, List<ColumnDiff> outputs, List<RuleDiff> rules) {
+        this(id, leftName, rightName, change, nonTabular, leftHitPolicy, rightHitPolicy, inputs, outputs, rules,
+                null, null);
+    }
+
+    public DecisionDiff(String id, String leftName, String rightName, ChangeType change, boolean nonTabular,
+                        String leftHitPolicy, String rightHitPolicy,
+                        List<ColumnDiff> inputs, List<ColumnDiff> outputs, List<RuleDiff> rules,
+                        String leftExpression, String rightExpression) {
         this.id = id;
         this.leftName = leftName;
         this.rightName = rightName;
@@ -29,5 +41,7 @@ public class DecisionDiff {
         this.inputs = Collections.unmodifiableList(inputs);
         this.outputs = Collections.unmodifiableList(outputs);
         this.rules = Collections.unmodifiableList(rules);
+        this.leftExpression = leftExpression;
+        this.rightExpression = rightExpression;
     }
 }

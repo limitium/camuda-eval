@@ -25,7 +25,11 @@ import java.util.TreeSet;
  * {@link MergeConflict.Kind#TEST_ADD_ADD}, {@link MergeConflict.Kind#TEST_COLUMN_DELETE_IN_USE}, and
  * a scenario renamed both ways ({@link MergeConflict.Kind#TEXT}).
  *
- * <p>The result reuses {@link MergeResult}: its "xml" fields hold the merged YAML.
+ * <p>The result reuses {@link MergeResult}: {@link MergeResult#merged()} and
+ * {@link MergeResult#preview()} hold the merged YAML.
+ *
+ * <p>Within a set, columns are identified by name, never by position: one side may have reordered
+ * them, so every case's values are placed by column name into the merged set's order.
  */
 public final class TestSpecMerger {
 
@@ -68,7 +72,9 @@ public final class TestSpecMerger {
                     oset != null ? oset : empty(bset != null ? bset : shape),
                     tset != null ? tset : empty(bset != null ? bset : shape),
                     chosen, conflicts);
-            if (!result.cases.isEmpty() || (oset != null && tset != null)) {
+            // A set removed on one side goes once nothing in it is left; one added on one side stays,
+            // even before it has cases (a fresh skeleton block has none).
+            if (!result.cases.isEmpty() || (oset != null && tset != null) || bset == null) {
                 merged.add(result);
             }
         }
@@ -232,19 +238,31 @@ public final class TestSpecMerger {
             result.put(k, new TestCase(scenario, ov.inputs, expected));
         }
 
-        // Re-shape every case to the merged columns.
+        // Re-shape every case to the merged columns: expectations to the merged expectation columns,
+        // inputs by name to the merged input order (each side may have its own).
+        DecisionTests shape = o.inputColumns.isEmpty() && !t.inputColumns.isEmpty() ? t : o;
         List<TestCase> shaped = new ArrayList<TestCase>();
         for (Map.Entry<String, TestCase> e : result.entrySet()) {
             TestCase c = e.getValue();
             DecisionTests from = oc.get(e.getKey()) == c ? o : (tc.get(e.getKey()) == c ? t : null);
+            List<Object> inputs = inputsFor(c, from != null ? from : o, shape.inputColumns);
             if (from != null) {
-                shaped.add(new TestCase(c.scenario, c.inputs, valuesFor(c, from, columns, bc.get(e.getKey()), b)));
+                shaped.add(new TestCase(c.scenario, inputs, valuesFor(c, from, columns, bc.get(e.getKey()), b)));
             } else {
-                shaped.add(c);
+                shaped.add(new TestCase(c.scenario, inputs, c.expected)); // built above, inputs from ours
             }
         }
-        DecisionTests shape = o.inputColumns.isEmpty() && !t.inputColumns.isEmpty() ? t : o;
         return new DecisionTests(shape.decision, shape.inputColumns, columns, shaped);
+    }
+
+    /** A case's input values, taken by column name from its own set and laid out in {@code order}. */
+    private static List<Object> inputsFor(TestCase c, DecisionTests from, List<String> order) {
+        List<Object> values = new ArrayList<Object>();
+        for (String col : order) {
+            int i = from.inputColumns.indexOf(col);
+            values.add(i >= 0 && i < c.inputs.size() ? c.inputs.get(i) : null);
+        }
+        return values;
     }
 
     /**
@@ -433,6 +451,9 @@ public final class TestSpecMerger {
             return new MergeResult(true, pick, new ArrayList<MergeConflict>(), 0, 0, 0, pick);
         }
         List<MergeConflict> conflicts = new ArrayList<MergeConflict>();
+        // TEST_EXPECTATION stands in for "the whole file": the conflict screen words each kind and has
+        // no wording for a file-level one, and the landing code reads any TEST_ kind as tests. The id
+        // ("tests|file") and the label say what it really is.
         conflicts.add(new MergeConflict(cid, MergeConflict.Kind.TEST_EXPECTATION, MergeConflict.Tier.SEMANTIC,
                 null, null, null, "the test file (it does not read as tests on one side, so it merges whole)",
                 null, null, null, MergeConflict.oursOrTheirs("this side's file", null, "the other side's file", null),

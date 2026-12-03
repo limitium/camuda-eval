@@ -259,6 +259,35 @@ class DmnDifferTest {
         assertTrue(diff.identical);
     }
 
+    @Test
+    @DisplayName("an edited literal expression is a change, and the diff carries both texts")
+    void literalExpressionEditIsAChange() {
+        String before = MergeFidelityTest.literal("L", "a + b");
+        String after = MergeFidelityTest.literal("L", "a * b");
+
+        DmnDiff diff = DmnDiffer.diff(before, after);
+        assertFalse(diff.identical, "a literal edit must not read as identical");
+        DecisionDiff decision = onlyDecision(diff);
+        assertEquals(ChangeType.CHANGED, decision.change);
+        assertTrue(decision.nonTabular);
+        assertEquals("a + b", decision.leftExpression);
+        assertEquals("a * b", decision.rightExpression);
+        assertTrue(DmnDiffer.diff(before, before).identical);
+    }
+
+    @Test
+    @DisplayName("renaming what a literal expression gives is a change")
+    void literalResultRenameIsAChange() {
+        String before = MergeFidelityTest.literal("L", "a + b");
+        String after = before.replace("name=\"total\"", "name=\"sum\"");
+
+        DecisionDiff decision = onlyDecision(DmnDiffer.diff(before, after));
+        assertEquals(ChangeType.CHANGED, decision.change);
+        assertEquals(1, decision.outputs.size(), "the result it gives reads as its one output");
+        assertEquals("total", decision.outputs.get(0).leftExpression);
+        assertEquals("sum", decision.outputs.get(0).rightExpression);
+    }
+
     // --- normalization ---------------------------------------------------------------------------
 
     @Test
@@ -271,6 +300,22 @@ class DmnDifferTest {
         String spaced = table().rule("r1", ">=   10", "\"LOW\"").xml();
         String tight = table().rule("r1", ">= 10", "\"LOW\"").xml();
         assertTrue(DmnDiffer.diff(spaced, tight).identical, "whitespace runs collapse");
+    }
+
+    @Test
+    @DisplayName("the string \"-\" is a value, not the wildcard; spaces inside a string are content")
+    void stringLiteralsKeepTheirContent() {
+        String any = table().rule("r1", "-", "\"LOW\"").xml();
+        String dash = table().rule("r1", "\"-\"", "\"LOW\"").xml();
+        assertFalse(DmnDiffer.diff(any, dash).identical, "\"-\" matches only the text -");
+
+        String twoSpaces = table().rule("r1", "\"New  York\"", "\"LOW\"").xml();
+        String oneSpace = table().rule("r1", "\"New York\"", "\"LOW\"").xml();
+        assertFalse(DmnDiffer.diff(twoSpaces, oneSpace).identical, "they are different strings");
+
+        String spacedOutside = table().rule("r1", "\"New  York\",   \"Paris\"", "\"LOW\"").xml();
+        String tightOutside = table().rule("r1", "\"New  York\", \"Paris\"", "\"LOW\"").xml();
+        assertTrue(DmnDiffer.diff(spacedOutside, tightOutside).identical, "whitespace between values still collapses");
     }
 
     // --- helpers ---------------------------------------------------------------------------------

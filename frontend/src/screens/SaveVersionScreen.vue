@@ -5,7 +5,7 @@
     <p class="lede">A commit is what colleagues see, what can be tried in an environment, and what is merged. This is exactly what changed since the last one.</p>
 
     <p v-if="space.loading && !space.changes.length" class="loading mt-7">Reading what changed…</p>
-    <p v-if="!space.loading && !space.changes.length" class="notice mt-7">Nothing has changed since the last commit{{ space.info?.lastMessage ? ` (“${space.info.lastMessage}”)` : '' }}.</p>
+    <p v-if="!space.loading && !space.error && !space.changes.length" class="notice mt-7">Nothing has changed since the last commit{{ space.info?.lastMessage ? ` (“${space.info.lastMessage}”)` : '' }}.</p>
 
     <p v-if="untested.length" class="notice notice-needs mt-7">
       {{ untested.join(', ') }} {{ untested.length === 1 ? 'has' : 'have' }} not passed {{ untested.length === 1 ? 'its' : 'their' }} tests since the last change. You can still commit; merging will refuse it until they pass.
@@ -171,7 +171,11 @@ function describeTests(before, after, names = {}) {
 }
 
 onMounted(async () => {
-  await space.open(ws);
+  try {
+    await space.open(ws);
+  } catch {
+    return; // said above the steps: what changed is not known
+  }
   space.changedTables.forEach(review);
 });
 
@@ -189,13 +193,13 @@ async function saveVersion() {
       app.say(`Committed ${result.shortCommit}: “${message.value.trim()}”. Colleagues can see it now, on every instance.`, 'clean');
     }
     message.value = '';
-    await space.refresh();
+    await space.refresh().catch(() => {}); // committed either way; a failed read is said above the steps
     router.push(spacePath(ws, space.tryAvailable ? '/try' : '/land'));
   } catch (error) {
     if (error.body?.code === 'BEHIND') {
       // Every git action starts from the newest commit: pull it first, then commit.
       app.say(`Not committed yet: ${error.message}.`, 'needs');
-      await space.open(ws);
+      await space.open(ws).catch(() => {});
       router.push(spacePath(ws, '/refresh'));
     } else {
       app.say(`Nothing was committed: ${error.message}. Your changes are untouched.`, 'needs');

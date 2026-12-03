@@ -1,0 +1,6 @@
+apiVersion: v2
+name: camunda-eval
+description: The DMN rules service (UI and API) for one tier. helm/values/<env>.yaml says which.
+type: application
+version: 0.1.0
+appVersion: "1.0-SNAPSHOT"

@@ -15,7 +15,8 @@ import java.util.Map;
  * the screen's own actions — deploy a tag, tag a release, create a release branch, commit, publish.
  * Each is checked against what the screen shows (the tag is there, the number is a version, the
  * button can be pressed) and comes back with the words of the card the person confirms. Nothing runs
- * here: the person confirms, and the screen runs it through the same code as its own button.
+ * here: the person confirms, and the screen runs it through the same code as its own button. A button
+ * the screen lists under {@code destructiveButtons} is confirmed on a loud card.
  */
 public class Actions {
 
@@ -181,7 +182,8 @@ public class Actions {
                     break;
                 }
                 p.put("button", button);
-                card(p, "Press " + button, button, false);
+                // A button the screen marks destructive (delete, discard) gets a card that says so.
+                card(p, "Press " + button, button, oneOf(button, context.path("destructiveButtons")) != null);
                 break;
             }
             case "go": {

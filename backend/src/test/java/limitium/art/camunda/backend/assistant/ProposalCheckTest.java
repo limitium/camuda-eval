@@ -1,5 +1,7 @@
 package limitium.art.camunda.backend.assistant;
 
+import limitium.art.camunda.backend.service.TestExecutionService;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
@@ -39,7 +41,7 @@ class ProposalCheckTest {
             + "</decisionTable></decision></definitions>";
 
     private static ProposalCheck.Outcome check(String proposal) throws Exception {
-        return new ProposalCheck(JSON.readTree(CONTEXT), XML).check(JSON.readTree(proposal));
+        return new ProposalCheck(JSON.readTree(CONTEXT), XML, new TestExecutionService()).check(JSON.readTree(proposal));
     }
 
     private static String rule(String when, String then) {
@@ -138,6 +140,31 @@ class ProposalCheckTest {
 
         String wrong = check("{\"type\":\"add_test\",\"table\":\"Fee Code\",\"given\":{\"region\":\"EU\"},\"expect\":{\"fee\":1}}").problems.toString();
         assertTrue(wrong.contains("`region`") && wrong.contains("`fee`"), wrong);
+    }
+
+    @Test
+    @DisplayName("under 'only one may match', the rules a rule overlaps are named from the engine's refusal")
+    void overlapUnderUnique() {
+        String unique = XML.replace("hitPolicy=\"FIRST\"", "hitPolicy=\"UNIQUE\"");
+        String overlap = ProposalCheck.reach(unique, "FeeCode", "r1",
+                new TestExecutionService());
+        assertTrue(overlap != null && overlap.contains("rule 1 overlaps rule 2"), overlap);
+        assertTrue(overlap.contains("only one rule may match"), overlap);
+    }
+
+    @Test
+    @DisplayName("a case that matches no rule today says so")
+    void testCaseMatchingNothing() throws Exception {
+        String strict = XML.replace("<inputEntry id=\"c1\"><text>-</text></inputEntry>",
+                "<inputEntry id=\"c1\"><text>\"FR\"</text></inputEntry>");
+        ProposalCheck.Outcome o = new ProposalCheck(JSON.readTree(CONTEXT), strict,
+                new TestExecutionService())
+                .check(JSON.readTree("{\"type\":\"add_test\",\"table\":\"FeeCode\",\"given\":{\"country\":\"DE\",\"amount\":10},\"expect\":{\"feeCode\":\"DE-STD\"}}"));
+        assertTrue(o.ok(), o.problems.toString());
+        JsonNode today = o.proposal.path("today");
+        assertTrue(today.path("noMatch").asBoolean(), today.toString());
+        assertFalse(today.path("agrees").asBoolean());
+        assertTrue(today.path("error").isMissingNode(), today.toString());
     }
 
     @Test

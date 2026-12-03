@@ -9,7 +9,6 @@ import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectInserter;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Ref;
-import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.TagBuilder;
 import org.eclipse.jgit.revwalk.RevCommit;
@@ -37,15 +36,17 @@ import java.util.Map;
  *   <li>A space untouched past the stale limit, with work that never landed, is <em>archived</em>: its
  *       newest commit is kept under {@code refs/archive/} with who, when and why, and it can be
  *       restored as a space in one step.</li>
- *   <li>A stale space with unsaved edits is left alone; only its owner can decide what those are
- *       worth, by saving a version.</li>
+ *   <li>A stale space with unsaved edits — or a version committed in its checkout that never reached
+ *       its branch — is left alone; only its owner can decide what those are worth, by saving.</li>
  *   <li>A release line older than the newest few is closed only if its newest commit is a released
  *       version and no open space lands in it. Its versions stay, so a fix to one recreates the line.</li>
  *   <li>The newest work is never touched.</li>
  * </ul>
  *
- * Applying is all or nothing and checked against what the caller was shown: if any branch moved or
- * any verdict changed since, nothing is done and the fresh plan comes back instead.
+ * Applying is checked as a whole against what the caller was shown: if any branch moved or any
+ * verdict changed since, nothing is done and the fresh plan comes back instead. Then archives come
+ * first and every removal is a compare-and-swap, so a failure part-way loses nothing; the remote
+ * loses a branch only after its archive has reached it, and only while it holds what was removed here.
  */
 public class BranchCleanup {
 
@@ -63,7 +64,7 @@ public class BranchCleanup {
         LANDED,
         /** Untouched past the limit, with work not in any line: kept in the archive. */
         STALE_UNLANDED,
-        /** Unsaved edits: only the owner can say what they are worth. */
+        /** Unsaved edits, or a version committed in the checkout but not on the branch: only the owner can say what they are worth. */
         UNSAVED_EDITS,
         /** An old line whose newest commit is a released version. */
         FULLY_RELEASED,
@@ -176,37 +177,55 @@ public class BranchCleanup {
         Duration stale = Duration.ofDays(properties.getStaleAfterDays());
         Duration grace = Duration.ofDays(properties.getIdleGraceDays());
         List<Workspace> spaces = store.workspaces();
+        Map<String, String> sharedHeads = new LinkedHashMap<>();
         int inUse = 0;
 
         for (Workspace space : spaces) {
             WorkspaceId id = WorkspaceId.parse(space.id);
+            // What a removal or an archive acts on is the branch — the one place a space is written —
+            // never the checkout, which may be behind it or hold a version the branch never got.
+            String head = store.sharedHead(id);
+            if (head == null) {
+                inUse++;
+                continue;
+            }
+            sharedHeads.put(space.id, head);
             Instant last = store.lastActivity(id, space.lastModifiedAt);
             boolean isStale = last.plus(stale).isBefore(now);
             List<String> detail = new ArrayList<>();
             detail.add(space.targetLine);
             boolean idle = last.plus(grace).isBefore(now);
-            // Landed: done with, offered straight away. The grace only protects a space just opened.
-            if (space.ahead == 0 && !space.dirty && store.landing(id, space.targetLine) != null) {
+            boolean holds = store.holdsUnsharedWork(id, space);
+            boolean landed = space.ahead == 0 && store.landing(id, space.targetLine) != null;
+            if (holds) {
+                // Unsaved edits, or a version committed in the checkout that never reached the branch:
+                // only the owner can say what those are worth. Shown as blocked once it would be offered.
+                if (isStale || idle || landed) {
+                    items.add(new Item(space.id, "SPACE", Action.BLOCKED, Reason.UNSAVED_EDITS, space.owner,
+                            space.name, head, last.toString(), space.lastMessage, detail));
+                } else {
+                    inUse++;
+                }
+            } else if (landed) {
+                // Landed: done with, offered straight away. The grace only protects a space just opened.
                 items.add(new Item(space.id, "SPACE", Action.REMOVE, Reason.LANDED, space.owner,
-                        space.name, space.head, last.toString(), space.lastMessage, detail));
-            } else if (space.ahead == 0 && !space.dirty && idle) {
+                        space.name, head, last.toString(), space.lastMessage, detail));
+            } else if (space.ahead == 0 && idle) {
                 items.add(new Item(space.id, "SPACE", Action.REMOVE, Reason.NOTHING_UNIQUE, space.owner,
-                        space.name, space.head, last.toString(), space.lastMessage, detail));
-            } else if (isStale && space.dirty) {
-                items.add(new Item(space.id, "SPACE", Action.BLOCKED, Reason.UNSAVED_EDITS, space.owner,
-                        space.name, space.head, last.toString(), space.lastMessage, detail));
+                        space.name, head, last.toString(), space.lastMessage, detail));
             } else if (isStale && space.ahead > 0) {
                 detail.add(String.valueOf(space.ahead));
                 items.add(new Item(space.id, "SPACE", Action.ARCHIVE, Reason.STALE_UNLANDED, space.owner,
-                        space.name, space.head, last.toString(), space.lastMessage, detail));
+                        space.name, head, last.toString(), space.lastMessage, detail));
             } else {
                 inUse++;
             }
         }
 
         List<String> kept = new ArrayList<>();
-        try (Git git = Git.open(store.mainCheckout().toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
-            Repository repository = git.getRepository();
+        Repository repository = store.repository();
+        Git git = Git.wrap(repository);
+        try (RevWalk walk = new RevWalk(repository)) {
             Map<ObjectId, List<String>> versionsAt = new LinkedHashMap<>();
             for (Ref ref : git.tagList().call()) {
                 String tag = ref.getName().substring(Constants.R_TAGS.length());
@@ -265,15 +284,25 @@ public class BranchCleanup {
     // --- applying it --------------------------------------------------------------------------------
 
     /**
-     * Applies the chosen items, each named with the head the caller saw. All or nothing: the plan is
-     * recomputed under the lock, and any item that moved, changed verdict or is blocked stops the
-     * whole run before a single ref moves.
+     * Applies the chosen items, each named with the head the caller saw. Checked as a whole first: the
+     * plan is recomputed under the lock, and any item that moved, changed verdict or is blocked stops
+     * the whole run before a single ref moves. Then archives are made before anything is removed, and
+     * each removal is a compare-and-swap against the head shown, so a failure part-way leaves work
+     * archived or still in place — never lost.
+     *
+     * <p>The remote is told after the locks are released: archives first, and a branch is removed there
+     * only once its archive has arrived; until then (or while the remote cannot be reached) the removal
+     * waits, and the next exchange finishes it.
      */
     public List<String> apply(Map<String, String> chosen, String by) throws IOException, GitAPIException {
         return apply(chosen, by, Instant.now());
     }
 
     List<String> apply(Map<String, String> chosen, String by, Instant now) throws IOException, GitAPIException {
+        List<String> done = new ArrayList<>();
+        Map<String, ObjectId> removed = new LinkedHashMap<>();
+        Map<String, String> requires = new LinkedHashMap<>();
+        List<String> archives = new ArrayList<>();
         store.lock().lock();
         // Hold every chosen space exclusively before checking anything: no save or commit can then
         // land between the check below and the removal. Taken in a fixed order (refLock first, then
@@ -300,49 +329,42 @@ public class BranchCleanup {
                 }
             }
 
-            List<String> done = new ArrayList<>();
             // Archive first: once every archive ref exists, nothing that follows can lose work.
-            Map<String, String> archivedAs = new LinkedHashMap<>();
             for (String id : chosen.keySet()) {
                 Item item = byId.get(id);
                 if (item.action == Action.ARCHIVE) {
-                    archivedAs.put(id, archive(item, by));
+                    String archive = archive(item, by);
+                    archives.add(archive);
+                    requires.put(Constants.R_HEADS + id, archive);
                 }
             }
             for (String id : chosen.keySet()) {
                 Item item = byId.get(id);
                 if ("SPACE".equals(item.kind)) {
-                    store.deleteWorkspace(WorkspaceId.parse(id));
+                    removed.putAll(store.removeSpaceHere(WorkspaceId.parse(id), ObjectId.fromString(item.head)));
                 } else {
-                    deleteLine(id, item.head);
+                    String ref = Constants.R_HEADS + id;
+                    if (!store.shared().cas(ref, ObjectId.fromString(item.head), null)) {
+                        throw new IOException("could not delete " + id + ": it changed meanwhile");
+                    }
+                    removed.put(ref, ObjectId.fromString(item.head));
                 }
                 done.add(id);
             }
-            return done;
         } finally {
+            // Whatever was removed here before a failure is still recorded, so the remote loses it too.
+            store.gateway().recordRemovals(removed, requires);
             for (int i = held.size() - 1; i >= 0; i--) {
                 held.get(i).unlock();
             }
             store.lock().unlock();
         }
+        store.gateway().sendNew(archives);
+        store.gateway().sendRemovals(removed.keySet(), null);
+        return done;
     }
 
-    private void deleteLine(String line, String expectedHead) throws IOException {
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            RefUpdate update = git.getRepository().updateRef(Constants.R_HEADS + line);
-            update.setExpectedOldObjectId(ObjectId.fromString(expectedHead));
-            update.setForceUpdate(true);
-            RefUpdate.Result result = update.delete();
-            if (result != RefUpdate.Result.FORCED && result != RefUpdate.Result.FAST_FORWARD
-                    && result != RefUpdate.Result.NO_CHANGE) {
-                throw new IOException("could not delete " + line + ": " + result);
-            }
-        }
-        // Deleted here; deleted on the remote too, or the next sync would bring it back.
-        store.removeFromRemote(Constants.R_HEADS + line);
-    }
-
-    /** Keeps a space's newest commit under refs/archive/, in a tag object that records the story. */
+    /** Keeps a space's newest saved commit (its branch) under refs/archive/, in a tag object that records the story. */
     private String archive(Item item, String by) throws IOException {
         WorkspaceId id = WorkspaceId.parse(item.id);
         String[] baseline = store.baselineOf(id);
@@ -353,22 +375,20 @@ public class BranchCleanup {
         story.put("reason", item.reason.name());
         story.put("lastActivity", item.lastActivity);
         String ref = ARCHIVE_PREFIX + item.id + "/" + STAMP.format(Instant.now());
-        try (Git git = Git.open(store.mainCheckout().toFile()); ObjectInserter inserter = git.getRepository().newObjectInserter()) {
+        ObjectId tagId;
+        try (ObjectInserter inserter = store.repository().newObjectInserter()) {
             TagBuilder tag = new TagBuilder();
             tag.setObjectId(ObjectId.fromString(item.head), Constants.OBJ_COMMIT);
             tag.setTag(ref.substring(ARCHIVE_PREFIX.length()));
             tag.setTagger(new PersonIdent(by == null ? properties.getAuthorName() : by, properties.getAuthorEmail()));
             tag.setMessage(JSON.writeValueAsString(story));
-            ObjectId tagId = inserter.insert(tag);
+            tagId = inserter.insert(tag);
             inserter.flush();
-            RefUpdate update = git.getRepository().updateRef(ref);
-            update.setNewObjectId(tagId);
-            update.setExpectedOldObjectId(ObjectId.zeroId());
-            RefUpdate.Result result = update.update();
-            if (result != RefUpdate.Result.NEW) {
-                throw new IOException("could not archive " + item.id + ": " + result);
-            }
         }
+        if (!store.shared().cas(ref, null, tagId)) {
+            throw new IOException("could not archive " + item.id + ": " + ref + " exists already");
+        }
+        store.gateway().created(java.util.Collections.singletonList(ref));
         return ref;
     }
 
@@ -376,8 +396,9 @@ public class BranchCleanup {
 
     public List<Archived> archived() throws IOException {
         List<Archived> result = new ArrayList<>();
-        try (Git git = Git.open(store.mainCheckout().toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
-            for (Ref ref : git.getRepository().getRefDatabase().getRefsByPrefix(ARCHIVE_PREFIX)) {
+        Repository repository = store.repository();
+        try (RevWalk walk = new RevWalk(repository)) {
+            for (Ref ref : repository.getRefDatabase().getRefsByPrefix(ARCHIVE_PREFIX)) {
                 RevObject object = walk.parseAny(ref.getObjectId());
                 if (!(object instanceof RevTag)) {
                     continue;
@@ -397,7 +418,10 @@ public class BranchCleanup {
         return result;
     }
 
-    /** Brings an archived space back, as it was; the archive entry goes once the space exists again. */
+    /**
+     * Brings an archived space back, as it was; the archive entry goes once the space exists again —
+     * here, and from the remote while it still holds exactly that entry, so no instance brings it back.
+     */
     public Workspace restore(String archiveRef) throws IOException, GitAPIException {
         Archived entry = null;
         for (Archived a : archived()) {
@@ -409,11 +433,14 @@ public class BranchCleanup {
             throw new IllegalArgumentException("no such archived space");
         }
         WorkspaceId id = WorkspaceId.parse(entry.branch);
+        if (id == null) {
+            throw new IllegalArgumentException("the archived branch " + entry.branch + " is not a work space name");
+        }
         Workspace restored = store.restoreWorkspace(id, entry.sha, entry.baseline, entry.targetLine);
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
-            RefUpdate update = git.getRepository().updateRef(archiveRef);
-            update.setForceUpdate(true);
-            update.delete();
+        ObjectId archived = store.shared().ref(archiveRef);
+        if (archived != null && store.shared().cas(archiveRef, archived, null)) {
+            store.gateway().recordRemovals(java.util.Collections.singletonMap(archiveRef, archived), null);
+            store.gateway().sendRemovals(java.util.Collections.singletonList(archiveRef), null);
         }
         return restored;
     }

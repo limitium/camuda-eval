@@ -1,21 +1,31 @@
-plugins {
-    id 'java'
-}
-
-group = 'limitium.art.camunda'
-version = '1.0-SNAPSHOT'
-
+// camunda-eval: evaluator (the DMN library), evaluator-test (JUnit factory for YAML tests) and backend
+// (the service, which also serves the built frontend). The frontend is a Vite project in frontend/,
+// built by the backend's build.
 allprojects {
+    group = 'limitium.art.camunda'
+    version = '1.0-SNAPSHOT'
+
     repositories {
         mavenCentral()
     }
-    
-    // Ensure Java 8 across all modules
+}
+
+subprojects {
     apply plugin: 'java'
-    sourceCompatibility = JavaVersion.VERSION_1_8
-    targetCompatibility = JavaVersion.VERSION_1_8
+
+    // The libraries run inside applications still on Java 8; the backend raises this for itself.
+    java {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
 
     tasks.withType(JavaCompile).configureEach {
         options.release = 8
+        options.encoding = 'UTF-8'
+        options.compilerArgs += ['-Xlint:deprecation', '-Xlint:unchecked']
+    }
+
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
     }
 }

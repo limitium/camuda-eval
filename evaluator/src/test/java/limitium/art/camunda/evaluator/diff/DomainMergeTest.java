@@ -71,7 +71,7 @@ class DomainMergeTest {
         String theirs = domain("level", "Tier", "level", "");   // they renamed tier -> level, and the check with it
         MergeResult result = DmnMerger.merge(base(), base(), theirs);
         assertTrue(result.clean, String.valueOf(result.conflicts));
-        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(result.mergedXml);
+        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(result.merged());
         assertEquals("level", merged.get("Tier").outputs.get(0).expression);
         assertEquals("level", merged.get("Discount").inputs.get(0).expression);
         assertEquals(Collections.singletonList("Tier"), merged.get("Discount").requiredDecisions);
@@ -86,13 +86,13 @@ class DomainMergeTest {
         MergeConflict lost = only(result, MergeConflict.Kind.CONNECTION_LOST);
         assertEquals("Fee", lost.decisionId);
         assertEquals(2, lost.choices.size(), "leave it, or follow the rename");
-        assertNotNull(result.previewXml, "there is always something to look at while deciding");
-        assertNull(result.mergedXml);
+        assertNotNull(result.preview(), "there is always something to look at while deciding");
+        assertNull(result.merged());
 
         MergeResult followed = DmnMerger.merge(base(), ours, theirs,
                 Collections.singletonMap(lost.id, Resolution.THEIRS));
         assertTrue(followed.clean, String.valueOf(followed.conflicts));
-        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(followed.mergedXml);
+        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(followed.merged());
         assertEquals("level", merged.get("Fee").inputs.get(0).expression);
         assertEquals(Collections.singletonList("Tier"), merged.get("Fee").requiredDecisions, "and it is connected again");
     }
@@ -106,7 +106,7 @@ class DomainMergeTest {
         MergeConflict clash = only(result, MergeConflict.Kind.RESULT_CLASH);
         MergeResult resolved = DmnMerger.merge(base(), ours, theirs, Collections.singletonMap(clash.id, Resolution.OURS));
         assertTrue(resolved.clean, String.valueOf(resolved.conflicts));
-        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(resolved.mergedXml);
+        Map<String, DecisionTableReader.Table> merged = DecisionTableReader.read(resolved.merged());
         assertEquals("band", merged.get("Segment").outputs.get(0).expression);
         assertFalse("band".equals(merged.get("Region").outputs.get(0).expression), "the other was renamed");
     }
@@ -119,7 +119,7 @@ class DomainMergeTest {
         MergeResult result = DmnMerger.merge(base(), ours, theirs);
         MergeConflict added = only(result, MergeConflict.Kind.DECISION_ADD_ADD);
         MergeResult theirsWins = DmnMerger.merge(base(), ours, theirs, Collections.singletonMap(added.id, Resolution.THEIRS));
-        assertEquals("charge", DecisionTableReader.read(theirsWins.mergedXml).get("Fee").outputs.get(0).expression);
+        assertEquals("charge", DecisionTableReader.read(theirsWins.merged()).get("Fee").outputs.get(0).expression);
     }
 
     @Test
@@ -134,7 +134,7 @@ class DomainMergeTest {
     void addedTableIsConnected() {
         MergeResult result = DmnMerger.merge(base(), base(), domain("tier", "Tier", "tier", consumer("Fee", "tier")));
         assertTrue(result.clean, String.valueOf(result.conflicts));
-        assertEquals(Collections.singletonList("Tier"), DecisionTableReader.read(result.mergedXml).get("Fee").requiredDecisions);
+        assertEquals(Collections.singletonList("Tier"), DecisionTableReader.read(result.merged()).get("Fee").requiredDecisions);
     }
 
     @Test
@@ -142,7 +142,7 @@ class DomainMergeTest {
     void headings() {
         MergeResult one = DmnMerger.merge(base(), base(), domain("tier", "Level", "tier", ""));
         assertTrue(one.clean);
-        assertEquals("Level", DecisionTableReader.read(one.mergedXml).get("Tier").outputs.get(0).label);
+        assertEquals("Level", DecisionTableReader.read(one.merged()).get("Tier").outputs.get(0).label);
         MergeResult both = DmnMerger.merge(base(), domain("tier", "Band", "tier", ""), domain("tier", "Level", "tier", ""));
         MergeConflict text = only(both, MergeConflict.Kind.TEXT);
         assertEquals(MergeConflict.Tier.COSMETIC, text.tier);

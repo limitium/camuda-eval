@@ -8,8 +8,11 @@ import org.camunda.bpm.model.dmn.instance.Input;
 import org.camunda.bpm.model.dmn.instance.InformationRequirement;
 import org.camunda.bpm.model.dmn.instance.InputEntry;
 import org.camunda.bpm.model.dmn.instance.InputExpression;
+import org.camunda.bpm.model.dmn.instance.LiteralExpression;
 import org.camunda.bpm.model.dmn.instance.Output;
 import org.camunda.bpm.model.dmn.instance.OutputEntry;
+import org.camunda.bpm.model.dmn.instance.Variable;
+import org.camunda.bpm.model.xml.ModelException;
 
 import java.io.ByteArrayInputStream;
 import java.io.UnsupportedEncodingException;
@@ -27,6 +30,10 @@ import java.util.Map;
  * decision table (a literal expression) and a decision table with no rules are both normal inputs
  * here, reported as {@code tabular == false} or an empty rule list rather than thrown as errors.
  * A diff of two documents must not fail because one of them contains an empty table.
+ *
+ * <p>An empty cell reads as {@code null}, the same as a rule that has no entry for a column at all;
+ * code comparing two sides must tell "this side has no such column" apart from it by the column
+ * lists, never by the cell value.
  */
 public final class DecisionTableReader {
 
@@ -51,7 +58,9 @@ public final class DecisionTableReader {
     public static final class Rule {
         public final String id;
         public final String description;
+        /** Each cell's text, trimmed; null when the cell is empty. */
         public final List<String> inputEntries;
+        /** Each cell's text, trimmed; null when the cell is empty (the rule gives no value there). */
         public final List<String> outputEntries;
 
         Rule(String id, String description, List<String> inputEntries, List<String> outputEntries) {
@@ -67,25 +76,53 @@ public final class DecisionTableReader {
         public final String decisionName;
         /** False when the decision holds no decision table, e.g. a literal expression. */
         public final boolean tabular;
-        /** Hit policy including aggregation, e.g. "UNIQUE" or "COLLECT SUM". Null when not tabular. */
+        /**
+         * Hit policy including aggregation, for reading and comparing: "UNIQUE", "RULE ORDER",
+         * "COLLECT SUM". Null when not tabular. Never split it to write it back — a policy name can
+         * itself contain a space; write {@link #policy} and {@link #aggregation}.
+         */
         public final String hitPolicy;
+        /** The hit policy alone, as the XML attribute holds it ("RULE ORDER", "COLLECT"). Null when not tabular. */
+        public final String policy;
+        /** The aggregation alone ("SUM", "COUNT", "MIN", "MAX"), or null when there is none. */
+        public final String aggregation;
         public final List<Column> inputs;
+        /** A table's result columns. Empty for a decision that is not a table: see {@link #variable}. */
         public final List<Column> outputs;
         public final List<Rule> rules;
         /** Ids of decisions this one consumes, from its information requirements. */
         public final List<String> requiredDecisions;
+        /**
+         * For a decision that is not a table, what it gives: its variable, read as a column whose
+         * {@code expression} is the result name. Null for a table, or when the decision declares none.
+         */
+        public final Column variable;
+        /** For a literal-expression decision, the expression text, trimmed. Null otherwise. */
+        public final String expression;
 
-        Table(String decisionId, String decisionName, boolean tabular, String hitPolicy,
+        Table(String decisionId, String decisionName, boolean tabular, String policy, String aggregation,
               List<Column> inputs, List<Column> outputs, List<Rule> rules,
-              List<String> requiredDecisions) {
+              List<String> requiredDecisions, Column variable, String expression) {
             this.decisionId = decisionId;
             this.decisionName = decisionName;
             this.tabular = tabular;
-            this.hitPolicy = hitPolicy;
+            this.policy = policy;
+            this.aggregation = aggregation;
+            this.hitPolicy = policy == null ? null : (aggregation == null ? policy : policy + " " + aggregation);
             this.inputs = Collections.unmodifiableList(inputs);
             this.outputs = Collections.unmodifiableList(outputs);
             this.rules = Collections.unmodifiableList(rules);
             this.requiredDecisions = Collections.unmodifiableList(requiredDecisions);
+            this.variable = variable;
+            this.expression = expression;
+        }
+
+        /** What this decision gives others: a table's result columns, or a literal's variable. */
+        public List<Column> results() {
+            if (tabular || variable == null) {
+                return outputs;
+            }
+            return Collections.singletonList(variable);
         }
     }
 
@@ -114,7 +151,14 @@ public final class DecisionTableReader {
 
         List<String> requiredDecisions = new ArrayList<String>();
         for (InformationRequirement requirement : decision.getInformationRequirements()) {
-            Decision required = requirement.getRequiredDecision();
+            Decision required;
+            try {
+                required = requirement.getRequiredDecision();
+            } catch (ModelException e) {
+                // Points at a decision that is not in this document — e.g. mid-merge, after one side
+                // removed it. Nothing is required from a decision that does not exist.
+                continue;
+            }
             if (required != null && required.getId() != null) {
                 requiredDecisions.add(required.getId());
             }
@@ -122,9 +166,24 @@ public final class DecisionTableReader {
 
         Collection<DecisionTable> decisionTables = decision.getChildElementsByType(DecisionTable.class);
         if (decisionTables.isEmpty()) {
-            return new Table(id, name, false, null,
+            // Not a table: what it gives and, for a literal expression, its text are all there is to
+            // compare. Without them an edited expression would read as unchanged.
+            Variable variable = decision.getVariable();
+            Collection<LiteralExpression> literals = decision.getChildElementsByType(LiteralExpression.class);
+            LiteralExpression literal = literals.isEmpty() ? null : literals.iterator().next();
+            String typeRef = variable == null ? null : variable.getTypeRef();
+            if (typeRef == null && literal != null) {
+                typeRef = literal.getTypeRef();
+            }
+            Column result = variable == null || variable.getName() == null
+                    ? null
+                    : new Column(variable.getId(), null, variable.getName(), typeRef);
+            String text = literal == null || literal.getText() == null
+                    ? null
+                    : trimToNull(literal.getText().getTextContent());
+            return new Table(id, name, false, null, null,
                     new ArrayList<Column>(), new ArrayList<Column>(), new ArrayList<Rule>(),
-                    requiredDecisions);
+                    requiredDecisions, result, text);
         }
 
         DecisionTable table = decisionTables.iterator().next();
@@ -159,15 +218,10 @@ public final class DecisionTableReader {
             rules.add(new Rule(rule.getId(), description, inputEntries, outputEntries));
         }
 
-        return new Table(id, name, true, hitPolicyOf(table), inputs, outputs, rules, requiredDecisions);
-    }
-
-    private static String hitPolicyOf(DecisionTable table) {
+        // Kept apart: "RULE ORDER" is one policy, "COLLECT SUM" a policy and an aggregation.
         String policy = table.getHitPolicy() == null ? "UNIQUE" : table.getHitPolicy().toString();
-        if (table.getAggregation() != null) {
-            policy = policy + " " + table.getAggregation().toString();
-        }
-        return policy;
+        String aggregation = table.getAggregation() == null ? null : table.getAggregation().toString();
+        return new Table(id, name, true, policy, aggregation, inputs, outputs, rules, requiredDecisions, null, null);
     }
 
     private static String trimToNull(String value) {

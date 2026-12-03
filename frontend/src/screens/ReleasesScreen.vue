@@ -38,7 +38,7 @@
           <header class="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
             <LineBullet :line="line.branch" :main-branch="app.info.mainBranch" size="lg" />
             <h2 class="text-xl">{{ line.branch }}</h2>
-            <span v-if="line.main" class="text-sm text-ink-2">where new work is merged; never tagged itself<template v-if="line.opensAfter"> · a release branch created from it starts after {{ line.opensAfter.slice(0, 7) }}, where {{ line.opensAfterLine }} started</template></span>
+            <span v-if="line.main" class="text-sm text-ink-2">where new work is merged; never tagged itself<template v-if="line.opensAfter"> · a release branch created from it starts after {{ shortSha(line.opensAfter) }}, where {{ line.opensAfterLine }} started</template></span>
             <span v-else-if="line.unreleased && line.versions.length" class="state state-live">{{ line.unreleased }} {{ line.unreleased === 1 ? 'change' : 'changes' }} since {{ line.versions[0].name }}</span>
             <span v-else-if="line.unreleased" class="state state-live">{{ line.unreleased }} {{ line.unreleased === 1 ? 'change' : 'changes' }}, no tags yet</span>
             <span v-else class="state state-clean">tagged {{ line.versions[0]?.name }}</span>
@@ -67,10 +67,10 @@
         <section v-if="at" class="rows mb-4 grid">
           <p class="grid gap-0.5 bg-select px-2 py-3">
             <span class="flex items-center gap-2">
-              <LineBullet v-if="isLine(at.lane)" :line="at.lane" :main-branch="app.info.mainBranch" size="sm" />
-              <strong class="min-w-0">“{{ plainMessage(at.message.split('\n')[0], app.info.mainBranch) }}”</strong>
+              <LineBullet v-if="isLine(at.lane, app.info.mainBranch)" :line="at.lane" :main-branch="app.info.mainBranch" size="sm" />
+              <strong class="min-w-0">“{{ plainMessage(at.message.split('\n')[0]) }}”</strong>
             </span>
-            <span class="text-sm text-ink-2">on {{ branchName(at.lane, app.info.mainBranch) }} · {{ at.author }} · <span class="text-xs text-ink-3">{{ whenText(at.when) }}</span> · <router-link :to="`/commit/${at.sha}`" class="mono">{{ at.sha.slice(0, 7) }}</router-link></span>
+            <span class="text-sm text-ink-2">on {{ at.lane }} · {{ at.author }} · <span class="text-xs text-ink-3">{{ whenText(at.when) }}</span> · <router-link :to="`/commit/${at.sha}`" class="mono">{{ shortSha(at.sha) }}</router-link></span>
           </p>
           <!-- What can be made at this commit, as tabs: on a release branch a tag or a release branch, on main a release branch. -->
           <div v-if="app.author && (versionLine || onMain)" class="flex items-end gap-0.5 overflow-x-auto px-2 pt-2" role="tablist" aria-label="What to make at this commit">
@@ -97,7 +97,7 @@
           <div v-else-if="mode === 'version' && versionLine" class="grid gap-2.5 px-2 py-3">
             <label class="label mb-0" for="notes">What is in it (optional)</label>
             <textarea id="notes" v-model="notes" class="field max-w-[60ch]" rows="2" placeholder="for example: Q4 promo discounts, rounding fix for fees"></textarea>
-            <TestReport :report="report" :busy="testing" :error="testError" :rev="at.sha.slice(0, 7)" />
+            <TestReport :report="report" :busy="testing" :error="testError" :rev="shortSha(at.sha)" />
           </div>
         </section>
         <p v-else class="mb-4 text-sm text-ink-2">Pick a commit in the graph — or a branch by its label, for its newest commit — to tag it or create a release branch from it.</p>
@@ -131,7 +131,7 @@
           <li v-for="(h, i) in d.history.slice(0, 5)" :key="i" class="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 py-1.5 text-sm">
             <span class="min-w-28 text-xs text-ink-3">{{ whenText(h.at) }}</span>
             <router-link v-if="h.release" :to="`/commit/${h.commit}`" class="tag mono">{{ h.release }}</router-link>
-            <span v-else-if="h.workspace" class="state state-live">Draft {{ branchName(h.workspace, app.info.mainBranch) }}</span>
+            <span v-else-if="h.workspace" class="state state-live">Draft {{ h.workspace }}</span>
             <span v-else class="text-ink-2">stopped {{ h.stopped.join(', ') }}</span>
             <span class="text-ink-2">{{ h.by ? `by ${h.by}` : '' }}</span>
           </li>
@@ -152,8 +152,10 @@ import Resolver from '../components/Resolver.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { testsText, useAssistant } from '../lib/assistant';
+import { shortSha, tabClass } from '../lib/names';
+import { isLine } from '../lib/routes';
 import { useStickyFit } from '../lib/stickyFit';
-import { app, branchName, plainMessage, whenText } from '../store';
+import { app, plainMessage, whenText } from '../store';
 
 /*
  * main and the release branches, their tags, and how fixes are merged between them. Any commit picked
@@ -164,7 +166,6 @@ const router = useRouter();
 const KEEP = 4;
 const graphSide = ref(null);
 const stickTop = useStickyFit(graphSide);
-const isLine = (branch) => branch === app.info.mainBranch || /^release\//.test(branch || '');
 const lines = ref(null);
 const history = ref(null);
 const loadError = ref(null);
@@ -270,7 +271,7 @@ const lineBlocked = computed(() => {
   const before = main.opensAfterLine;
   return i === fork
     ? `${next} cannot start from this commit: ${before} started here, and each release branch starts after the one before. Pick a newer commit of ${before} or of ${main.branch}.`
-    : `${next} cannot start from this commit: it is older than where ${before} started (${main.opensAfter.slice(0, 7)}). Pick a newer commit of ${before} or of ${main.branch}.`;
+    : `${next} cannot start from this commit: it is older than where ${before} started (${shortSha(main.opensAfter)}). Pick a newer commit of ${before} or of ${main.branch}.`;
 });
 // Merging a stalled release branch into newer branches: { line, result, answers, stale, busy }.
 const carry = ref(null);
@@ -331,6 +332,7 @@ const ghostText = computed(() => {
 });
 
 async function load() {
+  loadError.value = null;
   try {
     [lines.value, history.value] = await Promise.all([api.lines(), api.history(42).catch(() => null)]);
   } catch (error) {
@@ -358,29 +360,32 @@ function pickTip(line) {
   if (tip) pickCommit({ ...tip, lane: line.branch });
 }
 
-// The tests at the picked commit, as soon as tagging it is on the table.
+// The tests at the picked commit, as soon as tagging it is on the table; only the newest pick's
+// answer is shown.
+let checks = 0;
 watch([at, mode], async () => {
+  const check = ++checks;
   report.value = null;
   testError.value = null;
   blocked.value = null;
+  testing.value = false;
   if (!at.value || mode.value !== 'version' || !versionLine.value) return;
   const tagged = versionLine.value.versions.find((v) => v.commit === at.value.sha);
   if (tagged) {
     blocked.value = `This commit is tagged ${tagged.name} already. Tag a newer commit of ${versionLine.value.branch} once fixes are merged there.`;
     return;
   }
-  const sha = at.value.sha;
   testing.value = true;
   try {
-    const check = await api.release(versionLine.value.branch, null, true, sha);
-    if (at.value?.sha === sha) report.value = check.tests;
+    const answer = await api.release(versionLine.value.branch, null, true, at.value.sha);
+    if (check === checks) report.value = answer.tests;
   } catch (error) {
-    if (at.value?.sha !== sha) return;
+    if (check !== checks) return;
     if (error.body?.code === 'TESTS_FAILED') report.value = error.body.details;
     else if (['NOT_NEWER', 'NOTHING_NEW', 'NOT_ON_LINE'].includes(error.body?.code)) blocked.value = `It cannot be tagged: ${error.message}.`;
     else testError.value = error.message;
   } finally {
-    testing.value = false;
+    if (check === checks) testing.value = false;
   }
 });
 
@@ -389,7 +394,7 @@ async function make() {
   busy.value = true;
   try {
     const made = await api.release(line.branch, notes.value.trim() || null, false, at.value.sha, `v${tagNumber.value.trim().replace(/^v/, '')}`);
-    app.say(`Tagged ${made.commit.slice(0, 7)} as ${made.version}. Every test passed; it can be deployed now.`, 'clean');
+    app.say(`Tagged ${shortSha(made.commit)} as ${made.version}. Every test passed; it can be deployed now.`, 'clean');
     at.value = null;
     await load();
   } catch (error) {
@@ -406,7 +411,7 @@ async function openLine() {
   busy.value = true;
   try {
     const opened = await api.openLine(at.value.sha, number.value.trim() || null, at.value.lane);
-    app.say(`Created ${opened.line} at ${opened.commit.slice(0, 7)}. Its first tag will be ${opened.nextVersion}.`, 'clean');
+    app.say(`Created ${opened.line} at ${shortSha(opened.commit)}. Its first tag will be ${opened.nextVersion}.`, 'clean');
     at.value = null;
     await load();
   } catch (error) {
@@ -416,11 +421,6 @@ async function openLine() {
     busy.value = false;
   }
 }
-
-const tabClass = (active) => [
-  'tab -mb-px inline-flex h-[38px] items-center gap-1.5 border-b-2 px-3.5 whitespace-nowrap',
-  active ? 'active border-ink font-bold text-ink' : 'border-transparent font-medium text-ink-2 hover:text-ink'
-];
 
 const deployments = ref([]);
 const deploymentsLoading = ref(true);
@@ -447,15 +447,15 @@ useAssistant(() => ({
       .filter((l) => !l.main && l.unreleased)
       .map((l) => ` ${l.branch} has ${l.unreleased} ${l.unreleased === 1 ? 'commit' : 'commits'} not tagged yet: tagging its newest commit${l.nextVersion ? ` as ${l.nextVersion}` : ''} releases ${l.unreleased === 1 ? 'it' : 'them'}.`).join('')}`
     : mode.value === 'version'
-      ? (blocked.value ? `The picked commit cannot be tagged: ${blocked.value}` : `The picked commit ${at.value.sha.slice(0, 7)} on ${at.value.lane} is open on the Tag tab, to tag as v${tagNumber.value.trim().replace(/^v/, '')}.`)
+      ? (blocked.value ? `The picked commit cannot be tagged: ${blocked.value}` : `The picked commit ${shortSha(at.value.sha)} on ${at.value.lane} is open on the Tag tab, to tag as v${tagNumber.value.trim().replace(/^v/, '')}.`)
       : mode.value === 'line'
-        ? (lineBlocked.value ? `No release branch can be created at the picked commit: ${lineBlocked.value}` : `The picked commit ${at.value.sha.slice(0, 7)} on ${at.value.lane} is open on the Release branch tab, to create release/${number.value.trim()}.`)
+        ? (lineBlocked.value ? `No release branch can be created at the picked commit: ${lineBlocked.value}` : `The picked commit ${shortSha(at.value.sha)} on ${at.value.lane} is open on the Release branch tab, to create release/${number.value.trim()}.`)
         : 'The picked commit is on a work space, not on main or a release branch: merge it first.',
   branches: !lines.value ? (loadError.value || 'still being read') : lines.value.map((l) => `${l.branch}: ${l.main
     ? `main — where new work is merged; never tagged${l.opensLine ? `; a release branch created from it would be ${l.opensLine}` : ''}`
     : `${l.versions.length ? `tags ${l.versions.slice(0, 4).map((v) => `${v.name}${v.verified ? '' : ' (made by hand, not verified)'}`).join(', ')}` : 'no tags yet'}${l.unreleased ? `; ${l.unreleased} ${l.unreleased === 1 ? 'commit' : 'commits'} ${l.versions.length ? 'since its newest tag' : 'not tagged yet'}` : ''}${l.nextVersion ? `; its next tag would be ${l.nextVersion}` : ''}${l.nextBranch ? `; a release branch created from it would be ${l.nextBranch}` : ''}`}${l.missingFrom?.length ? `; its newest commits are NOT merged into ${l.missingFrom.join(', ')}` : ''}`),
   pickedCommit: at.value
-    ? `${at.value.sha.slice(0, 7)} on ${at.value.lane} by ${at.value.author} ${whenText(at.value.when)}: “${plainMessage(at.value.message.split('\n')[0])}”`
+    ? `${shortSha(at.value.sha)} on ${at.value.lane} by ${at.value.author} ${whenText(at.value.when)}: “${plainMessage(at.value.message.split('\n')[0])}”`
     : 'none — nothing is picked in the graph yet',
   tabsAtThePickedCommit: !at.value ? null : versionLine.value ? 'Tag, Release branch' : onMain.value ? 'Release branch' : 'none (a work space’s commit: merge it first)',
   tabOpen: mode.value === 'version' ? 'Tag' : mode.value === 'line' ? 'Release branch' : null,

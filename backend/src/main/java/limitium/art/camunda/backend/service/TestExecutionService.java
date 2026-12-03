@@ -1,34 +1,125 @@
 package limitium.art.camunda.backend.service;
 
-import limitium.art.camunda.backend.model.*;
+import limitium.art.camunda.backend.model.CoverageStatistics;
+import limitium.art.camunda.backend.model.DecisionCoverage;
+import limitium.art.camunda.backend.model.TestResult;
+import limitium.art.camunda.backend.model.TestStatistics;
 import limitium.art.camunda.evaluator.DmnEvaluator;
-import org.camunda.bpm.engine.variable.Variables;
-import org.springframework.stereotype.Service;
+import limitium.art.camunda.evaluator.Evaluation;
+import limitium.art.camunda.evaluator.testspec.CaseRunner;
+import limitium.art.camunda.evaluator.testspec.ChainScope;
 import limitium.art.camunda.evaluator.testspec.DecisionTests;
 import limitium.art.camunda.evaluator.testspec.TestCase;
 import limitium.art.camunda.evaluator.testspec.TestSpec;
 import limitium.art.camunda.evaluator.testspec.TestSpecReader;
 import limitium.art.camunda.evaluator.testspec.TestSpecValidator;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
 
-import java.math.BigDecimal;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
- * Runs the YAML test cases paired with a DMN table and reports pass/fail plus rule coverage.
+ * Evaluates decisions and runs the YAML test cases paired with a DMN file, reporting pass/fail and
+ * rule coverage. Every case's verdict comes from the evaluator's {@link CaseRunner}, the same one
+ * JUnit runs, so the editor, the gate and a build never disagree about a case.
  *
- * <p>The content-based {@link #runYamlTests} is the real implementation; the {@link Path} variant
- * just reads the files and delegates. Working from strings is what lets a merge candidate that
- * exists only in memory be tested without materialising it into a working tree.
+ * <p>Working from strings is what lets a merge candidate that exists only in memory be tested
+ * without materialising it into a working tree.
+ *
+ * <p>Work asked for on a request thread (an evaluation, the gate's runs) goes to the bounded run
+ * executor and is waited for only so long: one FEEL expression such as
+ * {@code for i in 1..100000000 return i} must not hold a request forever. The engine cannot be
+ * interrupted, so such an expression still occupies its worker until it ends; the limit frees the
+ * request and the executor's bound keeps the damage to its share of the cores.
  */
 @Service
 public class TestExecutionService {
 
     private static final Consumer<String> NO_LOG = line -> { };
 
-    /** Runs the cases in {@code yamlContent} against {@code dmnXml}. Progress is streamed to {@code log}. */
+    /** Thread-safe and costly to build, so one serves every run and evaluation. */
+    private final DmnEvaluator evaluator = new DmnEvaluator();
+    /** Null: work runs on the caller's thread, without a time limit. */
+    private final ExecutorService executor;
+    private final long evaluationTimeoutSeconds;
+    private final long testsTimeoutSeconds;
+
+    /** Runs everything on the caller's thread with no time limit: for tests and tools. */
+    public TestExecutionService() {
+        this(null, 0, 0);
+    }
+
+    /**
+     * @param executor                 the bounded executor test runs share
+     * @param evaluationTimeoutSeconds how long a request waits for one evaluation; 0 waits as long as it takes
+     * @param testsTimeoutSeconds      how long the gate waits for one domain's tests; 0 waits as long as it takes
+     */
+    @Autowired
+    public TestExecutionService(ExecutorService executor,
+                                @Value("${dmn.evaluation.timeout-seconds:10}") long evaluationTimeoutSeconds,
+                                @Value("${dmn.tests.timeout-seconds:120}") long testsTimeoutSeconds) {
+        this.executor = executor;
+        this.evaluationTimeoutSeconds = evaluationTimeoutSeconds;
+        this.testsTimeoutSeconds = testsTimeoutSeconds;
+    }
+
+    /** Work that did not finish within its time limit; the caller stopped waiting for it. */
+    public static class TimeLimitExceeded extends RuntimeException {
+        public TimeLimitExceeded(String message) {
+            super(message);
+        }
+    }
+
+    // --- one evaluation --------------------------------------------------------------------------
+
+    /**
+     * Evaluates one decision of the given content, saved or not. Values supplied for what a required
+     * decision gives replace that decision: the chain runs from there.
+     *
+     * @param inputs values by name; a null value is FEEL's null, a missing one cannot be read
+     * @throws TimeLimitExceeded after {@code dmn.evaluation.timeout-seconds}
+     */
+    public Evaluation evaluate(String dmnXml, String decision, Map<String, ?> inputs) {
+        Map<String, ?> values = inputs == null ? Collections.<String, Object>emptyMap() : inputs;
+        return withinLimit(() -> {
+            String scoped = ChainScope.cutXml(dmnXml, decision, values.keySet());
+            return evaluator.loadRuleFromString(scoped, decision).evaluate(values);
+        }, evaluationTimeoutSeconds, "evaluating " + decision);
+    }
+
+    // --- test runs -------------------------------------------------------------------------------
+
+    /**
+     * {@link #runYamlTests} on the run executor, waiting at most {@code dmn.tests.timeout-seconds}:
+     * for a caller on a request thread.
+     *
+     * @throws TimeLimitExceeded when the tests did not finish in time
+     */
+    public TestStatistics runYamlTestsWithinLimit(String dmnXml, String yamlContent) {
+        return withinLimit(() -> runYamlTests(dmnXml, yamlContent, null), testsTimeoutSeconds, "the tests");
+    }
+
+    /**
+     * Runs the cases in {@code yamlContent} against {@code dmnXml} on the caller's thread. Progress is
+     * streamed to {@code log}.
+     *
+     * @throws IllegalStateException when the cases do not match the tables
+     */
     public TestStatistics runYamlTests(String dmnXml, String yamlContent, Consumer<String> log) {
         Consumer<String> out = log != null ? log : NO_LOG;
 
@@ -39,28 +130,18 @@ public class TestExecutionService {
             out.accept("  " + problem.severity + " " + problem.message);
         }
         if (TestSpecValidator.hasErrors(problems)) {
-            StringBuilder why = new StringBuilder("the test cases do not match the tables: ");
-            boolean first = true;
-            for (TestSpecValidator.Problem problem : problems) {
-                if (problem.severity == TestSpecValidator.Problem.Severity.ERROR) {
-                    why.append(first ? "" : "; ").append(problem.message);
-                    first = false;
-                }
-            }
-            throw new IllegalStateException(why.toString());
+            throw new IllegalStateException(TestSpecValidator.errorSummary(problems));
         }
 
         TestSpec spec = TestSpecReader.read(yamlContent);
-
-        DmnEvaluator evaluator = new DmnEvaluator();
-        evaluator.setCollectCoverage(true);
+        CaseRunner runner = new CaseRunner(evaluator, dmnXml);
 
         int totalTests = spec.caseCount();
         out.accept("Found " + totalTests + " test cases across " + spec.decisions.size() + " decisions.");
 
         List<TestResult> results = new ArrayList<>();
         int index = 0;
-        Map<String, Integer> setsSeen = new java.util.HashMap<>();
+        Map<String, Integer> setsSeen = new HashMap<>();
         for (DecisionTests decision : spec.decisions) {
             // A table may have several test sets (alone, with part of its chain, with all of it);
             // numbering them keeps every case's name unique.
@@ -78,12 +159,12 @@ public class TestExecutionService {
                 boolean passed = false;
                 String errorMessage = null;
                 try {
-                    evaluate(evaluator, dmnXml, decision, testCase);
+                    runner.run(decision, testCase);
                     passed = true;
-                    out.accept("  \u2713 PASSED");
+                    out.accept("  ✓ PASSED");
                 } catch (Throwable t) {
                     errorMessage = formatExceptionWithCauses(t);
-                    out.accept("  \u2717 FAILED");
+                    out.accept("  ✗ FAILED");
                     out.accept("    " + errorMessage);
                 }
                 results.add(new TestResult(testName, passed,
@@ -91,124 +172,64 @@ public class TestExecutionService {
             }
         }
 
-        CoverageStatistics coverageStats = extractCoverageStatistics(dmnXml, evaluator);
-
         int passedTests = (int) results.stream().filter(r -> r.passed).count();
         int failedTests = totalTests - passedTests;
         int coveragePercent = totalTests > 0 ? (passedTests * 100) / totalTests : 0;
 
-        return new TestStatistics(totalTests, passedTests, failedTests, coveragePercent, results, coverageStats);
+        return new TestStatistics(totalTests, passedTests, failedTests, coveragePercent, results, coverageOf(runner));
     }
 
-    /**
-     * Evaluates one row and asserts every expected output, each against the table that gives it.
-     *
-     * <p>Results are read the way DMN gives them: no rule matched gives nothing, one rule its value, and
-     * several (COLLECT, RULE ORDER, OUTPUT ORDER) every value in order — which a list cell, [A, B], expects.
-     */
-    private void evaluate(DmnEvaluator evaluator, String dmnXml,
-                          DecisionTests decision, TestCase testCase) {
-        // What the block supplies decides what runs: a supplied value replaces the table that would
-        // give it, so the same table can be tested alone or with any length of its chain.
-        String scoped = limitium.art.camunda.evaluator.testspec.ChainScope.cutXml(dmnXml, decision.decision, decision.inputColumns);
-        var dec = evaluator.loadRuleFromString(scoped, decision.decision);
-        var vars = Variables.createVariables();
-        testCase.inputsAsMap(decision.inputColumns).forEach(vars::putValue);
-        var result = dec.evaluate(vars);
-
-        // A test of a chain may also expect what tables on the way give: each such expectation is
-        // checked against the table that gives it, evaluated with the same values.
-        Map<String, String> chainOutputs = new java.util.LinkedHashMap<>(
-                limitium.art.camunda.evaluator.testspec.ChainScope.of(dmnXml, decision.decision, decision.inputColumns).outputs);
-        chainOutputs.values().removeIf(decision.decision::equals);
-        Map<String, org.camunda.bpm.dmn.engine.DmnDecisionResult> given = new java.util.HashMap<>();
-        Map<String, String> names = new java.util.HashMap<>();
-        given.put(decision.decision, result);
-        names.put(decision.decision, dec.name());
-        for (int i = 0; i < decision.outputColumns.size(); i++) {
-            String output = decision.outputColumns.get(i);
-            String giver = chainOutputs.getOrDefault(output, decision.decision);
-            if (!given.containsKey(giver)) {
-                var upstream = evaluator.loadRuleFromString(scoped, giver);
-                names.put(giver, upstream.name());
-                given.put(giver, upstream.evaluate(vars));
-            }
-            check(testCase.expected.get(i), outputOf(given.get(giver), output), output, names.get(giver));
+    /** Every decision table with rules, and which of them the cases reached. */
+    private static CoverageStatistics coverageOf(CaseRunner runner) {
+        Map<String, DecisionCoverage> decisions = new LinkedHashMap<>();
+        int totalRules = 0;
+        int coveredRules = 0;
+        for (CaseRunner.RuleCoverage table : runner.coverage()) {
+            decisions.put(table.decision, new DecisionCoverage(table.rules.size(), table.covered.size(),
+                    table.ratio(), new ArrayList<>(table.uncovered)));
+            totalRules += table.rules.size();
+            coveredRules += table.covered.size();
         }
+        double overall = totalRules == 0 ? 1.0 : ((double) coveredRules / totalRules);
+        return new CoverageStatistics(totalRules, coveredRules, overall, decisions);
     }
 
-    /** No rule of the table matched, so it gave nothing. */
-    private static final Object NO_MATCH = new Object();
+    // --- running within a limit ------------------------------------------------------------------
 
-    /** What a table gave for one output: nothing, one value, or every matched rule's value in order. */
-    private static Object outputOf(org.camunda.bpm.dmn.engine.DmnDecisionResult result, String output) {
-        List<Object> values = new ArrayList<>();
-        for (Map<String, Object> entries : result.getResultList()) {
-            // A one-output table answers under its own name, whatever the column calls it.
-            values.add(entries.containsKey(output) || entries.size() != 1 ? entries.get(output) : entries.values().iterator().next());
+    private <T> T withinLimit(Supplier<T> work, long seconds, String what) {
+        if (executor == null) {
+            return work.get();
         }
-        if (values.isEmpty()) {
-            return NO_MATCH;
-        }
-        return values.size() == 1 ? values.get(0) : values;
-    }
-
-    /** One expectation against what the table gave, failing in words: what was expected, what came. */
-    private void check(Object expected, Object actual, String output, String table) {
-        if (actual == NO_MATCH) {
-            if (expected == null) {
-                return;
-            }
-            throw new AssertionError(output + ": expected " + shown(expected) + ", but no rule of " + table + " matched");
-        }
-        if (expected instanceof List<?> && !(actual instanceof List<?>)) {
-            actual = Collections.singletonList(actual);
-        }
-        if (!(expected instanceof List<?>) && actual instanceof List<?> many) {
-            throw new AssertionError(output + ": expected " + shown(expected) + ", but " + many.size() + " rules of " + table
-                    + " matched, giving " + shown(actual) + " — expect them all as a list, like [A, B]");
+        Callable<T> task = work::get;
+        Future<T> future;
+        try {
+            future = executor.submit(task);
+        } catch (RejectedExecutionException e) {
+            throw new IllegalStateException("the server is busy running other tests; try again shortly", e);
         }
         try {
-            assertEqualsNormalized(expected, actual);
-        } catch (AssertionError e) {
-            throw new AssertionError(output + ": expected " + shown(expected) + ", " + table + " gave " + shown(actual));
+            return seconds > 0 ? future.get(seconds, TimeUnit.SECONDS) : future.get();
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw new TimeLimitExceeded(what + " did not finish within " + seconds
+                    + " s: an expression may not end, such as a loop over a huge range");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new IllegalStateException(cause);
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while waiting for " + what, e);
         }
     }
 
-    private static String shown(Object value) {
-        if (value == null) {
-            return "nothing";
-        }
-        if (value instanceof List<?> list) {
-            List<String> parts = new ArrayList<>();
-            list.forEach(v -> parts.add(v == null ? "nothing" : String.valueOf(v)));
-            return "[" + String.join(", ", parts) + "]";
-        }
-        return String.valueOf(value);
-    }
-
-    private void assertEqualsNormalized(Object expected, Object actual) {
-        if (expected instanceof List<?> eList && actual instanceof List<?> aList) {
-            if (eList.size() != aList.size()) {
-                throw new AssertionError("List sizes differ: expected=" + eList.size() + ", actual=" + aList.size());
-            }
-            for (int i = 0; i < eList.size(); i++) {
-                assertEqualsNormalized(eList.get(i), aList.get(i));
-            }
-            return;
-        }
-        if (expected instanceof Number && actual instanceof Number) {
-            BigDecimal e = new BigDecimal(expected.toString());
-            BigDecimal a = new BigDecimal(actual.toString());
-            if (e.compareTo(a) != 0) {
-                throw new AssertionError("Numeric values differ: expected=" + e + ", actual=" + a);
-            }
-            return;
-        }
-        if (!Objects.equals(expected, actual)) {
-            throw new AssertionError("Values differ: expected=" + expected + ", actual=" + actual);
-        }
-    }
+    // --- errors in words -------------------------------------------------------------------------
 
     /** Builds a concise cause chain, so a parse error reports its root rather than a bare wrapper. */
     public static String formatExceptionWithCauses(Throwable throwable) {
@@ -227,45 +248,13 @@ public class TestExecutionService {
         return sb.toString();
     }
 
-    private CoverageStatistics extractCoverageStatistics(String dmnXml, DmnEvaluator evaluator) {
-        List<DmnEvaluator.CoverageEvent> coverageEvents = evaluator.getCoverageEvents();
-        List<String> decisions = evaluator.loadAllDecisionKeysFromString(dmnXml);
-
-        Map<String, DecisionCoverage> decisionCoverages = new LinkedHashMap<>();
-        int totalRules = 0;
-        int coveredRules = 0;
-
-        for (String decision : decisions) {
-            List<DmnEvaluator.RuleInfo> rules;
-            try {
-                rules = evaluator.loadAllRulesFromString(dmnXml, decision);
-            } catch (RuntimeException e) {
-                // A literal-expression decision or an empty decision table has no rules to cover.
-                // loadAllRulesFromString throws for both, so skip rather than failing the whole run.
-                continue;
-            }
-            totalRules += rules.size();
-
-            Set<String> covered = new HashSet<>();
-            for (DmnEvaluator.CoverageEvent evt : coverageEvents) {
-                if (evt.decisionKey.equals(decision)) {
-                    covered.add(evt.ruleId);
-                }
-            }
-            coveredRules += covered.size();
-
-            List<String> uncovered = new ArrayList<>();
-            for (DmnEvaluator.RuleInfo rule : rules) {
-                if (!covered.contains(rule.ruleId)) {
-                    uncovered.add(rule.ruleId);
-                }
-            }
-
-            double coverage = rules.isEmpty() ? 1.0 : ((double) covered.size() / rules.size());
-            decisionCoverages.put(decision, new DecisionCoverage(rules.size(), covered.size(), coverage, uncovered));
+    /** The engine's own words: the message of the deepest cause, rather than of the wrappers around it. */
+    public static String rootMessage(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
         }
-
-        double overallCoverage = totalRules == 0 ? 1.0 : ((double) coveredRules / totalRules);
-        return new CoverageStatistics(totalRules, coveredRules, overallCoverage, decisionCoverages);
+        String message = root.getMessage() != null ? root.getMessage() : throwable.getMessage();
+        return message == null ? root.getClass().getSimpleName() : message;
     }
 }

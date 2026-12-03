@@ -24,8 +24,8 @@
           @mouseenter="focused = s.id"
           @focus="focused = s.id"
         >
-          <span class="flex min-w-0 items-center gap-2 font-semibold"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(s), app.info.mainBranch)" /><span class="truncate">{{ s.name }}</span></span>
-          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s, app.info.mainBranch) }}</span>
+          <span class="flex min-w-0 items-center gap-2 font-semibold"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(s)" /><span class="truncate">{{ s.name }}</span></span>
+          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s) }}</span>
           <span :class="`state state-${savedStateOf(s).tone}`">{{ savedStateOf(s).text }}</span>
           <span class="text-right text-xs whitespace-nowrap text-ink-3 @max-[760px]:hidden">{{ whenText(s.lastModifiedAt) }}</span>
         </router-link>
@@ -44,8 +44,8 @@
           @mouseenter="focused = s.id"
           @focus="focused = s.id"
         >
-          <span class="flex min-w-0 items-center gap-2"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(s), app.info.mainBranch)" /><span class="min-w-0 truncate"><span class="font-semibold">{{ s.name }}</span> <span class="text-sm text-ink-2">· {{ s.owner }}</span></span></span>
-          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s, app.info.mainBranch) }}</span>
+          <span class="flex min-w-0 items-center gap-2"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(s)" /><span class="min-w-0 truncate"><span class="font-semibold">{{ s.name }}</span> <span class="text-sm text-ink-2">· {{ s.owner }}</span></span></span>
+          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s) }}</span>
           <span :class="`state state-${savedStateOf(s).tone === 'needs' ? 'quiet' : savedStateOf(s).tone}`">{{ savedStateOf(s).text }}</span>
           <span class="text-right text-xs whitespace-nowrap text-ink-3 @max-[760px]:hidden">{{ whenText(s.lastModifiedAt) }}</span>
         </router-link>
@@ -63,8 +63,8 @@
           :class="rowTone(s)"
           @mouseenter="focused = s.id"
         >
-          <span class="flex min-w-0 items-center gap-2"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineName(lineOf(s), app.info.mainBranch)" /><span class="min-w-0 truncate"><span class="font-semibold">{{ s.name }}</span> <span class="text-sm text-ink-2">· {{ s.owner }}</span></span></span>
-          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s, app.info.mainBranch) }}</span>
+          <span class="flex min-w-0 items-center gap-2"><LineBullet :line="lineOf(s)" :main-branch="app.info.mainBranch" size="sm" :title="lineOf(s)" /><span class="min-w-0 truncate"><span class="font-semibold">{{ s.name }}</span> <span class="text-sm text-ink-2">· {{ s.owner }}</span></span></span>
+          <span class="truncate text-ink-2 @max-[760px]:col-span-full @max-[760px]:row-start-2 @max-[760px]:whitespace-normal">{{ purposeOf(s) }}</span>
           <span class="text-sm text-ink-2">committed{{ s.savedOn ? ` on ${s.savedOn}` : '' }} <span class="text-xs text-ink-3">{{ whenText(s.lastModifiedAt) }}</span></span>
           <button type="button" class="btn btn-small" :aria-busy="opening === s.id" :disabled="opening === s.id" @click="continueHere(s)">{{ opening === s.id ? 'Opening…' : 'Continue here' }}</button>
         </div>
@@ -106,7 +106,7 @@ import SyncLine from '../components/SyncLine.vue';
 import { api } from '../lib/api';
 import { useBar } from '../lib/bar';
 import { useStickyFit } from '../lib/stickyFit';
-import { app, branchName, lineName, plainMessage, purposeOf, savedStateOf, spacePath, startLineOf, whenText } from '../store';
+import { app, purposeOf, savedStateOf, spacePath, startLineOf, whenText } from '../store';
 
 /* Work spaces: continue one (here, or one worked on elsewhere), or start a new one. */
 const router = useRouter();
@@ -155,6 +155,7 @@ const mine = computed(() => spaces.value.filter((s) => s.owner === app.info.user
 const others = computed(() => spaces.value.filter((s) => s.owner !== app.info.user));
 
 async function load() {
+  loadError.value = null;
   try {
     [spaces.value, elsewhere.value, history.value] = await Promise.all([api.spaces(), api.spacesElsewhere(), api.history(42).catch(() => null)]);
   } catch (e) {
@@ -185,7 +186,7 @@ useBar(() => {
     return {
       secondary: [openFor(c)],
       primary: {
-        label: (c.tips || []).includes(c.startOn) ? `Start a work space from ${branchName(c.startOn, app.info.mainBranch)}` : 'Start a work space from this commit',
+        label: (c.tips || []).includes(c.startOn) ? `Start a work space from ${c.startOn}` : 'Start a work space from this commit',
         run: () => router.push(startFromCommit(c))
       }
     };
@@ -193,7 +194,7 @@ useBar(() => {
   if (selectedLine.value) {
     return {
       secondary: [],
-      primary: { label: `Start a work space from ${branchName(selectedLine.value, app.info.mainBranch)}`, run: () => router.push(`/work/new?from=${encodeURIComponent(selectedLine.value)}`) }
+      primary: { label: `Start a work space from ${selectedLine.value}`, run: () => router.push(`/work/new?from=${encodeURIComponent(selectedLine.value)}`) }
     };
   }
   if (chosen.value) {

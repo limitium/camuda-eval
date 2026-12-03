@@ -22,7 +22,6 @@ import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
-import org.eclipse.jgit.revwalk.filter.RevFilter;
 import org.eclipse.jgit.treewalk.TreeWalk;
 
 import java.io.IOException;
@@ -38,8 +37,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Landing a space: into the line it targets, then carried forward through every newer line to the
@@ -142,15 +139,7 @@ public class Landing {
      */
     public Result land(WorkspaceId id, Map<String, Resolution> answers, Map<String, String> expectedTips,
                        boolean apply, String by) throws IOException, org.eclipse.jgit.api.errors.GitAPIException {
-        Workspace space = null;
-        for (Workspace w : store.workspaces()) {
-            if (w.id.equals(id.branch())) {
-                space = w;
-            }
-        }
-        if (space == null) {
-            throw new GitRuleStore.NoSuchSpace(id.branch());
-        }
+        Workspace space = store.describe(id); // NoSuchSpace when it has no checkout here
         if (space.dirty) {
             throw new Refused("UNSAVED", "there are changes that are not committed; only committed changes are merged");
         }
@@ -164,7 +153,7 @@ public class Landing {
         Map<String, Resolution> chosen = answers == null ? Collections.<String, Resolution>emptyMap() : answers;
         ReentrantLock lifecycle = store.lifecycleLock();
         lifecycle.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile());
+        try (Git git = Git.wrap(store.repository());
              ObjectInserter inserter = git.getRepository().newObjectInserter()) {
             Repository repository = git.getRepository();
             String[] baseline = store.baselineOf(id);
@@ -287,7 +276,7 @@ public class Landing {
         Map<String, Resolution> chosen = answers == null ? Collections.<String, Resolution>emptyMap() : answers;
         ReentrantLock lifecycle = store.lifecycleLock();
         lifecycle.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile());
+        try (Git git = Git.wrap(store.repository());
              ObjectInserter inserter = git.getRepository().newObjectInserter()) {
             Repository repository = git.getRepository();
             ObjectId tip = repository.resolve(Constants.R_HEADS + line);
@@ -323,15 +312,7 @@ public class Landing {
      */
     public Result pull(WorkspaceId id, String from, Map<String, Resolution> answers, String expectedHead,
                        boolean apply, String by) throws IOException, org.eclipse.jgit.api.errors.GitAPIException {
-        Workspace space = null;
-        for (Workspace w : store.workspaces()) {
-            if (w.id.equals(id.branch())) {
-                space = w;
-            }
-        }
-        if (space == null) {
-            throw new GitRuleStore.NoSuchSpace(id.branch());
-        }
+        Workspace space = store.describe(id); // NoSuchSpace when it has no checkout here
         if (space.dirty) {
             throw new Refused("UNSAVED", "there are uncommitted changes in this space; commit or undo them first, then merge");
         }
@@ -341,7 +322,7 @@ public class Landing {
         Map<String, Resolution> chosen = answers == null ? Collections.<String, Resolution>emptyMap() : answers;
         ReentrantLock lifecycle = store.lifecycleLock();
         lifecycle.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile());
+        try (Git git = Git.wrap(store.repository());
              ObjectInserter inserter = git.getRepository().newObjectInserter()) {
             Repository repository = git.getRepository();
             ObjectId ours = ObjectId.fromString(space.head);
@@ -388,11 +369,14 @@ public class Landing {
                 return result;
             }
             try {
+                // The space moves here and on the remote together, or not at all.
                 store.advanceSpace(id, space.head, commit.getName());
             } catch (IllegalStateException e) {
                 result.status = "MOVED";
                 result.message = e.getMessage();
                 return result;
+            } catch (GitRuleStore.NotSaved e) {
+                throw new Refused(e.code, e.getMessage());
             }
             result.status = "PULLED";
             return result;
@@ -409,15 +393,7 @@ public class Landing {
      */
     public Result refresh(WorkspaceId id, Map<String, Resolution> answers, boolean apply, String by)
             throws IOException, org.eclipse.jgit.api.errors.GitAPIException {
-        Workspace space = null;
-        for (Workspace w : store.workspaces()) {
-            if (w.id.equals(id.branch())) {
-                space = w;
-            }
-        }
-        if (space == null) {
-            throw new GitRuleStore.NoSuchSpace(id.branch());
-        }
+        Workspace space = store.describe(id); // NoSuchSpace when it has no checkout here
         if (sync.enabled()) {
             sync.run();
         }
@@ -434,7 +410,7 @@ public class Landing {
             return result;
         }
         boolean follows;
-        try (Git git = Git.open(store.mainCheckout().toFile())) {
+        try (Git git = Git.wrap(store.repository())) {
             follows = git.getRepository().resolve(here + "^{commit}") != null
                     && GitRuleStore.isAncestor(git.getRepository(), ObjectId.fromString(here), ObjectId.fromString(saved));
         }
@@ -445,7 +421,7 @@ public class Landing {
         }
         ReentrantLock lifecycle = store.lifecycleLock();
         lifecycle.lock();
-        try (Git git = Git.open(store.mainCheckout().toFile());
+        try (Git git = Git.wrap(store.repository());
              ObjectInserter inserter = git.getRepository().newObjectInserter()) {
             Repository repository = git.getRepository();
             ObjectId head = ObjectId.fromString(here);
@@ -768,8 +744,8 @@ public class Landing {
                     hop.conflicts.add(conflict(hop, domain, prefix, c));
                     change.conflicts++;
                 }
-                changes.put(dmn, r.previewXml.getBytes(StandardCharsets.UTF_8));
-                change.previewDmn = r.previewXml;
+                changes.put(dmn, r.preview().getBytes(StandardCharsets.UTF_8));
+                change.previewDmn = r.preview();
                 dmnChanged = true;
                 change.change = "merged";
             }
@@ -792,8 +768,8 @@ public class Landing {
                     hop.conflicts.add(added);
                     change.conflicts++;
                 }
-                changes.put(yaml, r.previewXml.getBytes(StandardCharsets.UTF_8));
-                change.previewYaml = r.previewXml;
+                changes.put(yaml, r.preview().getBytes(StandardCharsets.UTF_8));
+                change.previewYaml = r.preview();
                 yamlChanged = true;
                 change.change = "merged";
             }
@@ -906,13 +882,7 @@ public class Landing {
     // --- git plumbing --------------------------------------------------------------------------
 
     private static ObjectId mergeBase(Repository repository, ObjectId a, ObjectId b) throws IOException {
-        try (RevWalk walk = new RevWalk(repository)) {
-            walk.setRevFilter(RevFilter.MERGE_BASE);
-            walk.markStart(walk.parseCommit(a));
-            walk.markStart(walk.parseCommit(b));
-            RevCommit base = walk.next();
-            return base == null ? null : base.getId();
-        }
+        return SharedRepository.mergeBase(repository, a, b);
     }
 
     /** Every file under dmn/ and yaml/ at a commit; empty for none. */

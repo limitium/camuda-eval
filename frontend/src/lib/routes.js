@@ -25,3 +25,28 @@ export function bulletText(branch, mainBranch = 'main') {
   const n = lineNumber(branch);
   return n ? `${n.major}.${n.minor}${n.patch ? `.${n.patch}` : ''}` : '';
 }
+
+/** main or a release branch — a line with a bullet of its own — rather than a work space. */
+export function isLine(branch, mainBranch = 'main') {
+  return branch === mainBranch || /^release\//.test(branch || '');
+}
+
+/** The release branch a tag belongs to: release/M.m for a tag vM.m.p; null for anything else. */
+export function lineOfTag(tag) {
+  const m = /^v(\d+)\.(\d+)/.exec(tag || '');
+  return m ? `release/${m[1]}.${m[2]}` : null;
+}
+
+/**
+ * The line what an application runs belongs to: a tag's own release branch; a draft's, the branch it
+ * merges into (a fix to a tag: that tag's release branch).
+ */
+export function lineOfDeployed(version, mainBranch = 'main') {
+  if (!version) return null;
+  if (version.line) return version.line;
+  if (version.release) return lineOfTag(version.release);
+  const fixed = /^hotfix\//.test(version.workspace || '') ? lineOfTag(version.baseline) : null;
+  if (fixed) return fixed;
+  if (isLine(version.baseline, mainBranch)) return version.baseline;
+  return version.workspace ? mainBranch : null;
+}

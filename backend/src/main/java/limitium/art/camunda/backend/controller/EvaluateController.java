@@ -1,9 +1,8 @@
 package limitium.art.camunda.backend.controller;
 
+import limitium.art.camunda.backend.service.TestExecutionService;
 import limitium.art.camunda.evaluator.DmnEvaluator;
-import org.camunda.bpm.dmn.engine.DmnDecisionResult;
-import org.camunda.bpm.engine.variable.VariableMap;
-import org.camunda.bpm.engine.variable.Variables;
+import limitium.art.camunda.evaluator.Evaluation;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -31,69 +30,55 @@ public class EvaluateController {
         public Map<String, Object> inputs;
     }
 
-    private static final java.util.regex.Pattern OVERLAP = java.util.regex.Pattern.compile("DmnEvaluatedDecisionRuleImpl\\{id='([^']+)'");
+    private final TestExecutionService evaluations;
+
+    public EvaluateController(TestExecutionService evaluations) {
+        this.evaluations = evaluations;
+    }
 
     @PostMapping
     public ResponseEntity<?> evaluate(@RequestBody EvaluateRequest request) {
         if (request == null || request.dmnXml == null || request.decision == null) {
-            return ResponseEntity.badRequest().body(Collections.singletonMap("error", "content and decision are required"));
-        }
-        DmnEvaluator evaluator = new DmnEvaluator();
-        evaluator.setCollectCoverage(true);
-        VariableMap vars = Variables.createVariables();
-        if (request.inputs != null) {
-            request.inputs.forEach(vars::putValue);
+            throw ApiException.badRequest("content and decision are required");
         }
         Map<String, Object> body = new LinkedHashMap<>();
         try {
-            // Values supplied for what a required table gives replace that table: the chain runs from there.
-            String scoped = limitium.art.camunda.evaluator.testspec.ChainScope.cutXml(request.dmnXml, request.decision,
-                    request.inputs == null ? Collections.<String>emptySet() : request.inputs.keySet());
-            DmnDecisionResult result = evaluator.loadRuleFromString(scoped, request.decision).evaluate(vars);
+            Evaluation evaluation = evaluations.evaluate(request.dmnXml, request.decision, request.inputs);
             List<Map<String, Object>> rows = new ArrayList<>();
-            result.getResultList().forEach(entry -> rows.add(new LinkedHashMap<>(entry)));
+            evaluation.result().getResultList().forEach(entry -> rows.add(new LinkedHashMap<>(entry)));
             body.put("results", rows);
-            body.put("matched", matched(evaluator));
-            return ResponseEntity.ok(body);
-        } catch (RuntimeException e) {
-            // No rule matching is an answer, not a failure; anything else is said as it is.
-            String message = rootMessage(e);
+            body.put("matched", matched(evaluation));
+            // No rule matching is an answer, not a failure.
+            body.put("noMatch", !evaluation.matched());
+        } catch (DmnEvaluator.DmnHitPolicyViolationException e) {
             body.put("results", Collections.emptyList());
-            body.put("matched", matched(evaluator));
-            body.put("noMatch", message.startsWith("No rules matched"));
-            // Several rules matching a table that allows one is a fact about the rules, so name them.
-            java.util.regex.Matcher overlap = OVERLAP.matcher(message);
-            if (message.contains("only allows a single rule to match")) {
-                List<String> rules = new ArrayList<>();
-                while (overlap.find()) {
-                    rules.add(overlap.group(1));
-                }
-                body.put("overlap", rules);
+            body.put("matched", Collections.emptyList());
+            body.put("noMatch", false);
+            if ("UNIQUE".equals(e.hitPolicy) && request.decision.equals(e.decisionKey)) {
+                // Several rules matching a table that allows one is a fact about the rules, so name them.
+                body.put("overlap", e.ruleIds);
                 body.put("error", null);
             } else {
-                body.put("error", message.startsWith("No rules matched") ? null : message);
+                body.put("error", e.getMessage());
             }
-            return ResponseEntity.ok(body);
+        } catch (RuntimeException e) {
+            body.put("results", Collections.emptyList());
+            body.put("matched", Collections.emptyList());
+            body.put("noMatch", false);
+            body.put("error", TestExecutionService.rootMessage(e));
         }
+        return ResponseEntity.ok(body);
     }
 
-    private static List<Map<String, String>> matched(DmnEvaluator evaluator) {
+    /** Every table the evaluation went through, required ones first, with the rules that decided. */
+    private static List<Map<String, String>> matched(Evaluation evaluation) {
         List<Map<String, String>> out = new ArrayList<>();
-        for (DmnEvaluator.CoverageEvent event : evaluator.getCoverageEvents()) {
+        evaluation.matchedRules().forEach((decision, rules) -> rules.forEach(rule -> {
             Map<String, String> m = new LinkedHashMap<>();
-            m.put("decision", event.decisionKey);
-            m.put("rule", event.ruleId);
+            m.put("decision", decision);
+            m.put("rule", rule);
             out.add(m);
-        }
+        }));
         return out;
-    }
-
-    private static String rootMessage(Throwable e) {
-        Throwable t = e;
-        while (t.getCause() != null && t.getCause() != t) {
-            t = t.getCause();
-        }
-        String message = e.getMessage() != null && e.getMessage().startsWith("No rules matched") ? e.getMessage() : t.getMessage();
-        return message == null ? e.getClass().getSimpleName() : message;
     }
 }

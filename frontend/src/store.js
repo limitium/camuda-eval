@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import { api } from './lib/api';
+import { shortSha } from './lib/names';
 
 /*
  * App-wide state: what this instance is, who is asking, and the transcript — the plain-language line
@@ -102,15 +103,15 @@ export function savedStateOf(space) {
 }
 
 /** What a work space is for, said the way an analyst would say it. */
-export function purposeOf(space, mainBranch = 'main') {
+export function purposeOf(space) {
   if (!space) return '';
   if (space.kind === 'hotfix' || space.kind === 'HOTFIX') {
-    return `Fixing ${space.baseline}, merges into ${lineName(space.targetLine, mainBranch)}`;
+    return `Fixing ${space.baseline}, merges into ${space.targetLine || ''}`;
   }
   // Started from one commit: name it short, like git does, not by its whole hash.
-  const base = /^[0-9a-f]{40}$/.test(space.baseline || '') ? `commit ${space.baseline.slice(0, 7)}` : lineName(space.baseline, mainBranch);
+  const base = /^[0-9a-f]{40}$/.test(space.baseline || '') ? `commit ${shortSha(space.baseline)}` : space.baseline || '';
   if (space.baseline === space.targetLine) return `Building on ${base}`;
-  return `Building on ${base}, merges into ${lineName(space.targetLine, mainBranch)}`;
+  return `Building on ${base}, merges into ${space.targetLine || ''}`;
 }
 
 /** Any wording as a branch name: lower case, words joined by dashes, nothing git would refuse. */
@@ -118,11 +119,6 @@ export function branchSlug(text) {
   return String(text || '').trim().toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/-{2,}/g, '-')
     .replace(/^[-.]+|[-.]+$/g, '').replace(/\.lock$/, '');
-}
-
-/** Any branch by its git name: main, release/1.0, feature/alice/pricing, hotfix/bob/x. */
-export function branchName(ref) {
-  return String(ref || '');
 }
 
 /**
@@ -137,11 +133,6 @@ export function startLineOf(c, mainBranch = 'main') {
     .sort((a, b) => number(a)[0] - number(b)[0] || number(a)[1] - number(b)[1] || number(a)[2] - number(b)[2]);
   if (releases.length) return releases[releases.length - 1];
   return c?.lane === mainBranch || /^release\//.test(c?.lane || '') ? c.lane : null;
-}
-
-/** main or a release branch by its git name (release/1.0); kept apart from branchName for its callers. */
-export function lineName(ref) {
-  return String(ref || '');
 }
 
 /**
